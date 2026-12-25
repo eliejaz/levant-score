@@ -1,5 +1,5 @@
 import { nullableNumber } from './scoreInteger.js'
-const ENGINE_VERSION=5
+const ENGINE_VERSION=6
 const RULES_URL=`/game_rules.wasm?v=${ENGINE_VERSION}`
 const encoder=new TextEncoder()
 const decoder=new TextDecoder()
@@ -52,7 +52,7 @@ function engineGame(game){
     roundLimit:game.roundLimit,
     roundCount:game.roundCount,
     players:game.players.map(player=>({id:player.id,name:player.name,teamNumber:player.teamNumber,totalScore:playerTotal(game,player)})),
-    priorRoundRules:game.rounds.map(round=>round.ruleCode??null),
+    priorRoundRules:game.presetCode.startsWith('trex')?game.rounds.map(round=>round.ruleCode??null):[],
   }
 }
 

@@ -1,24 +1,25 @@
-const CACHE='levant-score-local-v4'
-const SHELL=['/','/index.html','/manifest.webmanifest','/favicon.svg','/game_rules.wasm?v=2']
+// Vite injects the version and all offline files when writing the production build.
+const {cacheName,files}=self.offlineBuild
 
 self.addEventListener('install',event=>{
-  event.waitUntil(caches.open(CACHE).then(cache=>cache.addAll(SHELL)).then(()=>self.skipWaiting()))
+  event.waitUntil(caches.open(cacheName).then(cache=>cache.addAll(files)).then(()=>self.skipWaiting()))
 })
 
 self.addEventListener('activate',event=>{
-  event.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(key=>key!==CACHE).map(key=>caches.delete(key)))).then(()=>self.clients.claim()))
+  event.waitUntil((async()=>{
+    const keys=await caches.keys()
+    await Promise.all(keys.filter(key=>key.startsWith('levant-score-local-')&&key!==cacheName).map(key=>caches.delete(key)))
+    await self.clients.claim()
+  })())
 })
 
 self.addEventListener('fetch',event=>{
-  if(event.request.method!=='GET'||new URL(event.request.url).origin!==self.location.origin)return
-  if(event.request.mode==='navigate'){
-    event.respondWith(fetch(event.request).then(response=>{const copy=response.clone();caches.open(CACHE).then(cache=>cache.put('/index.html',copy));return response}).catch(()=>caches.match('/index.html')))
-    return
+  const request=event.request
+  const url=new URL(request.url)
+  if(request.method!=='GET'||url.origin!==self.location.origin||url.pathname.startsWith('/api/'))return
+  if(request.mode==='navigate'){
+    event.respondWith(fetch(request).catch(async()=> (await caches.open(cacheName)).match('/index.html')))
+  }else if(files.includes(url.pathname+url.search)){
+    event.respondWith(caches.open(cacheName).then(async cache=>(await cache.match(request))||fetch(request)))
   }
-  if(new URL(event.request.url).pathname==='/game_rules.wasm'){
-    event.respondWith(caches.match(event.request).then(cached=>cached||fetch(event.request).then(response=>{if(response.ok){const copy=response.clone();caches.open(CACHE).then(cache=>cache.put(event.request,copy))}return response})))
-    return
-  }
-  event.respondWith(caches.match(event.request).then(cached=>cached||fetch(event.request).then(response=>{if(response.ok){const copy=response.clone();caches.open(CACHE).then(cache=>cache.put(event.request,copy))}return response})))
 })
-

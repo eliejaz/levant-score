@@ -71,6 +71,13 @@ pub struct StatusRequest {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GameRevision {
+    pub expected_updated_at: Option<DateTime<Utc>>,
+    pub expected_round_id: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ListGamesQuery {
     pub status: Option<Status>,
     pub page: Option<i64>,

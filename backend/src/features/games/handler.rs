@@ -116,6 +116,7 @@ pub async fn create(
 ) -> ApiResult<Json<GameView>> {
     validate_create(&request)?;
     let preset = presets::get(&request.preset_code);
+    require(preset.code == request.preset_code, "Unknown game preset")?;
     let custom = request.preset_code == "custom";
     let team_mode = if custom {
         request.team_mode.unwrap_or(preset.team_mode)
@@ -137,6 +138,13 @@ pub async fn create(
 
     let id = Uuid::new_v4();
     let now = Utc::now();
+    require(
+        request
+            .custom_preset_name
+            .as_ref()
+            .is_none_or(|name| name.trim().chars().count() <= 80),
+        "Game type must be at most 80 characters",
+    )?;
     let preset_name = if custom {
         request
             .custom_preset_name
@@ -169,6 +177,27 @@ pub async fn create(
         preset.round_limit
     };
     let target_score = request.target_score.or(preset.default_target);
+    require(
+        target_score.map_or(threshold == ThresholdRule::None, |target| target > 0),
+        "Enter a positive target score",
+    )?;
+    if custom {
+        require(
+            (mode == ScoreMode::Team) == team_mode,
+            "Choose a matching score mode",
+        )?;
+        if team_mode {
+            let teams: HashSet<_> = request
+                .players
+                .iter()
+                .filter_map(|p| p.team_number)
+                .collect();
+            require(
+                teams.len() >= 2 && teams.iter().all(|n| *n > 0),
+                "Choose at least two teams",
+            )?;
+        }
+    }
     let players: Vec<DbPlayer> = request
         .players
         .iter()
@@ -207,12 +236,30 @@ pub async fn create(
     })))
 }
 
+fn check_revision(game: &DbGame, revision: &GameRevision) -> ApiResult<()> {
+    if revision
+        .expected_updated_at
+        .is_some_and(|expected| expected.timestamp_micros() != game.updated_at.timestamp_micros())
+    {
+        return Err(ApiError::Conflict(
+            "The game changed. Refresh and try again.".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub async fn rematch(
     State(state): State<AppState>,
+    Query(revision): Query<GameRevision>,
     AuthUser(owner): AuthUser,
     Path(source_id): Path<Uuid>,
 ) -> ApiResult<Json<GameView>> {
     let source = load_game_state(&state.pool, source_id, owner, 0).await?;
+    check_revision(&source.game, &revision)?;
+    require(
+        source.game.game_status() == Status::Finished,
+        "Finish this game before starting a rematch.",
+    )?;
     let id = Uuid::new_v4();
     let now = Utc::now();
     let players: Vec<DbPlayer> = source
@@ -244,6 +291,7 @@ pub async fn rematch(
 
 pub async fn add_round(
     State(state): State<AppState>,
+    Query(revision): Query<GameRevision>,
     AuthUser(owner): AuthUser,
     Path(id): Path<Uuid>,
     Json(request): Json<AddRoundRequest>,
@@ -264,6 +312,7 @@ pub async fn add_round(
         return Err(bad("ruleCode must be at most 40 characters"));
     }
     let mut game = load_game_state(&state.pool, id, owner, 20).await?;
+    check_revision(&game.game, &revision)?;
     if game.game.game_status() == Status::Finished {
         return Err(ApiError::Conflict(
             "Reopen the game before adding a round".into(),
@@ -354,6 +403,7 @@ pub async fn add_round(
 
 pub async fn update_round(
     State(state): State<AppState>,
+    Query(revision): Query<GameRevision>,
     AuthUser(owner): AuthUser,
     Path((id, round_id)): Path<(Uuid, Uuid)>,
     Json(request): Json<AddRoundRequest>,
@@ -374,16 +424,35 @@ pub async fn update_round(
         return Err(bad("ruleCode must be at most 40 characters"));
     }
 
-    let mut source = load_game_state(&state.pool, id, owner, i64::from(i32::MAX)).await?;
+    // Replay needs the edited suffix. Keep at least one full page for the response
+    // and for Trex, whose longest game has twenty contracts.
+    let limit = sqlx::query_scalar::<_, i32>(
+        "SELECT g.round_count-r.round_number+1 FROM games g JOIN rounds r ON r.game_id=g.id
+         WHERE g.id=$1 AND g.owner_id=$2 AND r.id=$3",
+    )
+    .bind(id)
+    .bind(owner)
+    .bind(round_id)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or_else(|| ApiError::NotFound("Round not found".into()))?;
+    let mut source = load_game_state(&state.pool, id, owner, i64::from(limit.max(20))).await?;
+    check_revision(&source.game, &revision)?;
+    let manually_finished =
+        source.game.game_status() == Status::Finished && source.game.outcome_data.is_none();
     if !source.rounds.iter().any(|round| round.id == round_id) {
         return Err(ApiError::NotFound("Round not found".into()));
     }
-    source.scores = sqlx::query_as::<_, DbScore>("SELECT score.round_id,score.player_id,score.points FROM score_entries score JOIN rounds round ON round.id=score.round_id WHERE round.game_id=$1 ORDER BY round.round_number,score.player_id")
-        .bind(id)
-        .fetch_all(&state.pool)
-        .await?;
+    let loaded_ids: Vec<_> = source.rounds.iter().map(|r| r.id).collect();
+    source.scores = sqlx::query_as::<_, DbScore>(
+        "SELECT score.round_id,score.player_id,score.points FROM score_entries score
+         JOIN players p ON p.id=score.player_id WHERE score.round_id=ANY($1) ORDER BY p.seat_order",
+    )
+    .bind(&loaded_ids)
+    .fetch_all(&state.pool)
+    .await?;
     let previous_updated_at = source.game.updated_at;
-    let mut original_rounds = source.rounds.clone();
+    let mut original_rounds = std::mem::take(&mut source.rounds);
     original_rounds.sort_by_key(|round| round.round_number);
     let edited_number = original_rounds
         .iter()
@@ -409,17 +478,13 @@ pub async fn update_round(
     source.game.round_count = edited_number - 1;
     source.game.status = Status::Active.as_str().to_owned();
     source.game.outcome_data = None;
-    source
-        .rounds
-        .retain(|round| round.round_number < edited_number);
+    let boundary = original_rounds.partition_point(|round| round.round_number < edited_number);
+    let replay_rounds = original_rounds.split_off(boundary);
+    source.rounds = original_rounds;
     source
         .scores
         .retain(|score| !affected_round_ids.contains(&score.round_id));
 
-    let replay_rounds = original_rounds
-        .into_iter()
-        .filter(|round| round.round_number >= edited_number)
-        .collect::<Vec<_>>();
     let total_rounds = replay_rounds.len();
     for (index, original) in replay_rounds.into_iter().enumerate() {
         let round_request = if original.id == round_id {
@@ -467,7 +532,7 @@ pub async fn update_round(
                 points,
             });
         }
-        source.rounds.insert(0, replayed_round);
+        source.rounds.push(replayed_round);
         source.game.round_count += 1;
         source.game.status = if finished {
             Status::Finished.as_str().to_owned()
@@ -512,6 +577,9 @@ pub async fn update_round(
         .find(|round| round.id == round_id)
         .expect("edited round exists after replay");
 
+    if manually_finished {
+        source.game.status = Status::Finished.as_str().to_owned();
+    }
     let mut transaction = state.pool.begin().await?;
     let updated = sqlx::query(
         "UPDATE games SET status=$1,outcome_data=$2,updated_at=$3 WHERE id=$4 AND owner_id=$5 AND updated_at=$6",
@@ -556,21 +624,35 @@ pub async fn update_round(
         .await?;
     transaction.commit().await?;
 
+    source.rounds.reverse();
+    source.rounds.truncate(20);
     source.game.updated_at = now;
     Ok(Json(view(&source)))
 }
 
 pub async fn undo(
     State(state): State<AppState>,
+    Query(revision): Query<GameRevision>,
     AuthUser(owner): AuthUser,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<GameMutation>> {
     let mut game = load_game_state(&state.pool, id, owner, 1).await?;
+    check_revision(&game.game, &revision)?;
+    if game.game.game_status() != Status::Active {
+        return Err(ApiError::Conflict(
+            "Reopen the game before undoing a round".into(),
+        ));
+    }
     let latest = game
         .rounds
         .first()
         .cloned()
         .ok_or_else(|| ApiError::Conflict("There is no round to undo".into()))?;
+    if revision.expected_round_id.is_some_and(|id| id != latest.id) {
+        return Err(ApiError::Conflict(
+            "The game changed. Refresh and try again.".into(),
+        ));
+    }
     let removed_scores = sqlx::query_as::<_, DbScore>(
         "SELECT round_id,player_id,points FROM score_entries WHERE round_id=$1",
     )
@@ -580,16 +662,36 @@ pub async fn undo(
     let player_ids: Vec<Uuid> = removed_scores.iter().map(|score| score.player_id).collect();
     let values: Vec<i32> = removed_scores.iter().map(|score| score.points).collect();
     let now = Utc::now();
-    let round_count = sqlx::query_scalar::<_, i32>("WITH score_values AS (SELECT * FROM UNNEST($5::uuid[],$6::int[]) AS scores(player_id,points)), updated_players AS (UPDATE players p SET total_score=p.total_score-scores.points FROM score_values scores WHERE p.id=scores.player_id AND p.game_id=$3 RETURNING p.id), deleted AS (DELETE FROM rounds WHERE id=$1 AND game_id=$3 RETURNING id), updated_game AS (UPDATE games SET round_count=GREATEST(round_count-1,0),status='ACTIVE',outcome_data=NULL,updated_at=$2 WHERE id=$3 AND owner_id=$4 AND EXISTS (SELECT 1 FROM deleted) RETURNING round_count) SELECT round_count FROM updated_game")
-        .bind(latest.id)
-        .bind(now)
-        .bind(id)
-        .bind(owner)
-        .bind(&player_ids)
-        .bind(&values)
-        .fetch_optional(&state.pool)
-        .await?
-        .ok_or_else(|| ApiError::Conflict("There is no round to undo".into()))?;
+    // Only the request that owns this revision can remove the latest hand.
+    // Both dependent writes use RETURNING so a stale request cannot change totals.
+    let round_count = sqlx::query_scalar::<_, i32>(
+        "WITH changed AS (
+            UPDATE games SET round_count=round_count-1, outcome_data=NULL, updated_at=$2
+            WHERE id=$3 AND owner_id=$4 AND updated_at=$7 AND status='ACTIVE'
+              AND round_count=$8 AND EXISTS(
+                SELECT 1 FROM rounds WHERE id=$1 AND game_id=$3 AND round_number=$8)
+            RETURNING round_count
+         ), deleted AS (
+            DELETE FROM rounds WHERE id=$1 AND game_id=$3 AND EXISTS(SELECT 1 FROM changed)
+            RETURNING id
+         ), adjusted AS (
+            UPDATE players p SET total_score=p.total_score-s.points
+            FROM UNNEST($5::uuid[],$6::int[]) AS s(player_id,points)
+            WHERE p.id=s.player_id AND p.game_id=$3 AND EXISTS(SELECT 1 FROM deleted)
+         )
+         SELECT round_count FROM changed",
+    )
+    .bind(latest.id)
+    .bind(now)
+    .bind(id)
+    .bind(owner)
+    .bind(&player_ids)
+    .bind(&values)
+    .bind(game.game.updated_at)
+    .bind(latest.round_number)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or_else(|| ApiError::Conflict("There is no round to undo".into()))?;
     for removed in &removed_scores {
         if let Some(player) = game
             .players
@@ -617,23 +719,28 @@ pub async fn undo(
 
 pub async fn set_status(
     State(state): State<AppState>,
+    Query(revision): Query<GameRevision>,
     AuthUser(owner): AuthUser,
     Path(id): Path<Uuid>,
     Json(request): Json<StatusRequest>,
 ) -> ApiResult<Json<GameMutation>> {
     let mut game = load_game_state(&state.pool, id, owner, 0).await?;
+    check_revision(&game.game, &revision)?;
     let now = Utc::now();
     let result = sqlx::query(
-        "UPDATE games SET status=$1,outcome_data=NULL,updated_at=$2 WHERE id=$3 AND owner_id=$4",
+        "UPDATE games SET status=$1,outcome_data=NULL,updated_at=$2 WHERE id=$3 AND owner_id=$4 AND updated_at=$5 AND status<>$1",
     )
     .bind(request.status.as_str())
     .bind(now)
     .bind(id)
     .bind(owner)
+    .bind(game.game.updated_at)
     .execute(&state.pool)
     .await?;
     if result.rows_affected() == 0 {
-        return Err(ApiError::NotFound("Game not found".into()));
+        return Err(ApiError::Conflict(
+            "The game changed. Refresh and try again.".into(),
+        ));
     }
     game.game.status = request.status.as_str().to_owned();
     game.game.outcome_data = None;
@@ -749,8 +856,14 @@ fn standings_from_players(game: &DbGame, players: &[DbPlayer]) -> Vec<StandingVi
         ScoreDirection::HighWins => totals.sort_by_key(|a| std::cmp::Reverse(a.total)),
         ScoreDirection::LowWins => totals.sort_by_key(|a| a.total),
     }
+    let mut previous = None;
+    let mut rank = 0;
     for (index, item) in totals.iter_mut().enumerate() {
-        item.position = index as i32 + 1;
+        if previous != Some(item.total) {
+            rank = index as i32 + 1;
+            previous = Some(item.total);
+        }
+        item.position = rank;
     }
     totals
 }

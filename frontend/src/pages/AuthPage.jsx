@@ -32,9 +32,9 @@ export default function AuthPage() {
         <h2>{mode === 'signup' ? (ar ? 'خلّينا نبلّش' : 'Let’s set the table') : (ar ? 'رجعت نورت' : 'Welcome back')}</h2>
         <p>{mode === 'signup' ? (ar ? 'حساب واحد، كل سهراتك محفوظة.' : 'One account. Every game night, remembered.') : (ar ? 'كمّل اللعبة من وين تركتها.' : 'Pick up right where your table left off.')}</p>
         <form onSubmit={submit}>
-          {mode === 'signup' && <label>{ar?'اسمك':'Your name'}<input name="displayName" required maxLength="80" placeholder={ar?'مثلاً: إيلي':'e.g. Elie'}/></label>}
-          <label>{ar?'البريد الإلكتروني':'Email address'}<input type="email" name="email" required placeholder="you@example.com" dir="ltr"/></label>
-          <label>{ar?'كلمة السر':'Password'}<div className="password-input"><input type={show?'text':'password'} name="password" required minLength={mode==='signup'?8:1} placeholder="••••••••" dir="ltr"/><button type="button" onClick={()=>setShow(!show)}>{show?<EyeOff size={18}/>:<Eye size={18}/>}</button></div></label>
+          {mode === 'signup' && <label>{ar?'اسمك':'Your name'}<input name="displayName" autoComplete="name" required maxLength="80" placeholder={ar?'مثلاً: إيلي':'e.g. Elie'}/></label>}
+          <label>{ar?'البريد الإلكتروني':'Email address'}<input type="email" name="email" autoComplete="username" required placeholder="you@example.com" dir="ltr"/></label>
+          <label>{ar?'كلمة السر':'Password'}<div className="password-input"><input type={show?'text':'password'} name="password" autoComplete={mode==='signup'?'new-password':'current-password'} required minLength={mode==='signup'?8:1} placeholder="••••••••" dir="ltr"/><button type="button" aria-label={ar?'إظهار كلمة السر':'Show password'} aria-pressed={show} onClick={()=>setShow(!show)}>{show?<EyeOff size={18}/>:<Eye size={18}/>}</button></div></label>
           {error && <div className="form-error">{error}</div>}
           <button className="primary-button auth-submit" disabled={loading}>{loading ? <span className="button-spinner"/> : <>{mode==='signup'?(ar?'إنشاء الحساب':'Create my account'):(ar?'دخول':'Log in')}<ArrowRight size={19}/></>}</button>
         </form>

@@ -8,7 +8,7 @@ import { warmApi } from './lib/api'
 import { getStorageMode } from './lib/runtime'
 import './styles.css'
 
-navigator.serviceWorker?.register('/sw.js').catch(()=>{})
+if(import.meta.env.PROD)navigator.serviceWorker?.register('/sw.js').catch(()=>{})
 if(getStorageMode()==='api')warmApi()
 
 ReactDOM.createRoot(document.getElementById('root')).render(
