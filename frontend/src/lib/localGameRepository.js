@@ -1,3 +1,4 @@
+import { nullableNumber } from './scoreInteger.js'
 import { evaluateRound, getGamePresets } from './rulesEngine.js'
 import { calculateStandings } from './standings.js'
 
@@ -148,11 +149,9 @@ function requireGame(state,id){const game=state.currentGame?.id===id?state.curre
 function readState(){try{const current=normalizeState(JSON.parse(localStorage.getItem(STORAGE_KEY)||'null'));if(current)return current;const legacy=normalizeState(JSON.parse(localStorage.getItem(LEGACY_STORAGE_KEY)||'null'));return legacy||clone(EMPTY_STATE)}catch{return clone(EMPTY_STATE)}}
 function normalizeState(state){if(state?.version===2&&Array.isArray(state.historyGames))return {...state,historyGames:state.historyGames.slice(0,HISTORY_GAME_LIMIT)};if(state?.version===1&&'historyGame'in state)return {version:2,currentGame:state.currentGame||null,historyGames:state.historyGame?[state.historyGame]:[]};return null}
 function writeState(state){try{localStorage.setItem(STORAGE_KEY,JSON.stringify(state))}catch(error){throw new Error(error?.name==='QuotaExceededError'?'Browser storage is full. Export or delete a game and try again.':'Could not save this game on this device.')}}
-function nullableNumber(value){return value==null||value===''?null:Number(value)}
 function ensure(condition,message){if(!condition)throw bad(message)}
 function bad(message){return new Error(message)}
 function conflict(message){return new Error(message)}
 function notFound(){return new Error('Game not found')}
 function clone(value){return typeof structuredClone==='function'?structuredClone(value):JSON.parse(JSON.stringify(value))}
 function uuid(){return globalThis.crypto?.randomUUID?.()||`${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`}
-

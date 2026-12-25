@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { ArrowLeft, Check, ChevronDown, ChevronUp, Crown, Eye, Flag, History, Minus, Pencil, Plus, RefreshCw, RotateCcw, Trash2, Trophy, X } from 'lucide-react'
+import { ClearingNumberInput } from '../components/ScoreInput'
 import Shell from '../components/Shell'
 import Loading from '../components/Loading'
 import { gameRepository } from '../lib/gameRepository'
@@ -103,7 +104,7 @@ function RoundModal({game,round,t,ar,onClose,onSave,busy}) {
     {game.presetCode==='chinese'&&<ChineseGuide ar={ar}/>}
     {game.presetCode==='quatorze'&&<QuatorzeGuide allAtOnce={quatorzeAllAtOnce} setAllAtOnce={setQuatorzeAllAtOnce} ar={ar}/>}
     {(game.presetCode==='trex'||game.presetCode==='trex-complex')&&<label className="contract-picker">{ar?'العقد':'Contract'}<select value={ruleCode} onChange={e=>setRuleCode(e.target.value)}>{trexContracts(game.presetCode,ar).map(c=><option key={c.code} value={c.code} disabled={game.rounds.filter(r=>r.id!==round?.id&&r.ruleCode===c.code).length>=4}>{c.label}</option>)}</select></label>}
-    {game.presetCode==='tarneeb'&&<div className="contract-grid"><label>{ar?'الفريق الطالب':'Bidder team'}<select value={bidderTeam} onChange={e=>setBidderTeam(Number(e.target.value))}>{participants.map(p=><option key={p.key} value={p.teamNumber}>{p.name}</option>)}</select></label><label>{ar?'الطلب':'Bid'}<ClearingNumberInput min="7" max="13" value={contractBid} onChange={value=>setContractBid(value===''?'':Number(value))}/></label><label>{ar?'الأكلات المأخوذة':'Tricks won'}<ClearingNumberInput min="0" max="13" value={contractTricks} onChange={value=>setContractTricks(value===''?'':Number(value))}/></label></div>}
+    {game.presetCode==='tarneeb'&&<div className="contract-grid"><label>{ar?'الفريق الطالب':'Bidder team'}<select value={bidderTeam} onChange={e=>setBidderTeam(Number(e.target.value))}>{participants.map(p=><option key={p.key} value={p.teamNumber}>{p.name}</option>)}</select></label><label>{ar?'الطلب':'Bid'}<ClearingNumberInput min="7" max="13" value={contractBid} onChange={setContractBid}/></label><label>{ar?'الأكلات المأخوذة':'Tricks won'}<ClearingNumberInput min="0" max="13" value={contractTricks} onChange={setContractTricks}/></label></div>}
     <div className="score-inputs">{participants.map((p,i)=><RuleEntry key={p.key} game={scoringGame} participant={p} index={i} entry={entries[p.key]} entries={entries} ruleCode={ruleCode} ar={ar} field={field} toggle={toggle} bidderTeam={bidderTeam} contractBid={contractBid} contractTricks={contractTricks} openLeekha={openLeekha} chooseChineseWinner={chooseChineseWinner} quatorzeWinner={quatorzeWinner} chooseQuatorzeWinner={setQuatorzeWinner} quatorzeAllAtOnce={quatorzeAllAtOnce} preview={validation.result?.scores.find(score=>p.playerIds.includes(score.playerId))}/>)}</div>
     <label className="note-field">{t.note}<input value={note} onChange={e=>setNote(e.target.value)} maxLength="240" placeholder={t.noteHint}/></label><div className="modal-actions"><button type="button" className="secondary-button" onClick={onClose}>{ar?'إلغاء':'Cancel'}</button><button className="primary-button" disabled={busy||!validation.ok}>{busy?<span className="button-spinner"/>:<><Check size={18}/>{round?(ar?'حفظ التعديل':'Save changes'):t.saveRound}</>}</button></div>
   </form></div></div>
@@ -164,13 +165,6 @@ function QuatorzePlayerControl({id,entry,winner,allAtOnce,ar,field,chooseWinner}
 }
 
 function NumberControl({value,min,max,onChange}) { const n=Number(value||0); return <div className="number-stepper"><button type="button" disabled={n<=min} onClick={()=>onChange(n-1)}><Minus size={18}/></button><ClearingNumberInput min={min} max={max} value={value} onChange={onChange}/><button type="button" disabled={n>=max} onClick={()=>onChange(n+1)}><Plus size={18}/></button></div> }
-
-function ClearingNumberInput({value,onChange,...props}) {
-  const previousValue=useRef(value)
-  const clear=()=>{previousValue.current=value;onChange('')}
-  const restore=()=>{if(value==='')onChange(previousValue.current)}
-  return <input type="number" {...props} value={value} onFocus={clear} onBlur={restore} onChange={event=>onChange(event.target.value)}/>
-}
 
 function TrexControls({id,entry,ruleCode,ar,field}) {
   if(ruleCode==='TREX') return <label className="compact-input finish-input">{ar?'الترتيب':'Finish'}<select value={entry.finishPosition} onChange={e=>field(id,'finishPosition',e.target.value)}>{[1,2,3,4].map(n=><option key={n} value={n}>#{n} · {[200,150,100,50][n-1]}</option>)}</select></label>
