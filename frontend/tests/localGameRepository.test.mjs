@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { localGameRepository as games } from '../src/lib/localGameRepository.js'
+import { parseScoreInteger } from '../src/lib/scoreInteger.js'
 import { calculateRoundTotals } from '../src/lib/roundHistory.js'
 
 globalThis.localStorage=memoryStorage()
@@ -9,6 +10,30 @@ const rulesWasm=readFileSync(new URL('../public/game_rules.wasm',import.meta.url
 globalThis.fetch=async()=>new Response(rulesWasm,{status:200,headers:{'content-type':'application/wasm'}})
 
 test.beforeEach(()=>localStorage.clear())
+
+test('score input accepts whole numbers and only permits a minus for signed scores',()=>{
+  assert.equal(parseScoreInteger('0',false),0)
+  assert.equal(parseScoreInteger('12',false),12)
+  assert.equal(parseScoreInteger('\u0661\u0662',false),12)
+  assert.equal(parseScoreInteger('\u06f1\u06f2',false),12)
+  assert.equal(parseScoreInteger('-12',true),-12)
+  assert.equal(parseScoreInteger('-12',false),null)
+  for(const value of ['','-','+2','e','1e2','2E-1','12abc','1.5','1,5','0x10',' 3','1 2','--2','2147483648',-2147483649,1.5,Infinity,NaN,true]){
+    assert.equal(parseScoreInteger(value),null,String(value))
+  }
+})
+
+test('non-integer targets, new scores and edited scores cannot be saved offline',async()=>{
+  await assert.rejects(()=>games.createGame({...createRequest('custom'),targetScore:'1e2'}),/whole number/)
+  const game=await games.createGame(createRequest('custom'))
+  const request=points=>({scores:game.players.map((player,i)=>({playerId:player.id,points:i===0?points:0}))})
+  await assert.rejects(()=>games.addRound(game.id,request('0x10')),/whole number/)
+  const added=await games.addRound(game.id,request(-12))
+  await assert.rejects(()=>games.updateRound(game.id,added.round.id,request('12abc')),/whole number/)
+  const saved=await games.getGame(game.id)
+  assert.equal(saved.roundCount,1)
+  assert.equal(saved.rounds[0].inputData.scores[0].points,-12)
+})
 
 test('round history reconstructs every running score after each hand',()=>{
   const game={standings:[{key:'p1',total:15},{key:'p2',total:2}],rounds:[

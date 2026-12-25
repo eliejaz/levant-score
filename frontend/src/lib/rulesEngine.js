@@ -1,3 +1,4 @@
+import { nullableNumber } from './scoreInteger.js'
 const ENGINE_VERSION=5
 const RULES_URL=`/game_rules.wasm?v=${ENGINE_VERSION}`
 const encoder=new TextEncoder()
@@ -85,6 +86,3 @@ function playerTotal(game,player){
   if(game.scoreMode==='TEAM')return standing.playerIds?.[0]===player.id?standing.total:0
   return standing.total
 }
-
-function nullableNumber(value){return value==null||value===''?null:Number(value)}
-
