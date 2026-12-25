@@ -45,7 +45,7 @@ One frontend deployment contains both modes. The home page explicitly offers sig
 | Account | Rust API + Neon PostgreSQL | Required |
 | Offline | This browser's `localStorage` | None |
 
-The offline edition keeps at most one active game and the latest ten finished games. When an eleventh game is finished, the oldest history item is removed automatically. It also registers a service worker, so after the first successful load it can open without a network connection. Browser data is device- and browser-profile-specific and can be removed by clearing site data.
+The offline edition keeps at most one active game and the latest ten finished games. When an eleventh game is finished, the oldest history item is removed automatically. The production build precaches the app, routes and matching rules engine for use offline after installation completes. The dashboard can download a local JSON backup. Starting a new table can finish the previous game and save it to history in one operation. Browser data is device- and browser-profile-specific and can be removed by clearing site data.
 
 `backend/game-rules` is the single authoritative implementation for presets, scoring, round validation, automatic game-ending rules, and structured winner outcomes. The API links it as a native Rust library. The frontend loads the compiled `frontend/public/game_rules.wasm`, so browser validation, offline scoring, and offline preset setup execute that exact same code rather than a JavaScript rewrite. JavaScript only adapts UI/storage data into the engine contract and renders localized helpers.
 

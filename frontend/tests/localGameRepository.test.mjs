@@ -2,6 +2,9 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { localGameRepository as games } from '../src/lib/localGameRepository.js'
+import { gameResult } from '../src/lib/standings.js'
+import { roundRequestFor } from '../src/lib/roundRequest.js'
+import { gameError } from '../src/lib/gameError.js'
 import { parseScoreInteger } from '../src/lib/scoreInteger.js'
 import { calculateRoundTotals } from '../src/lib/roundHistory.js'
 
@@ -122,7 +125,7 @@ test('400 outcome chooses the qualifying partnership, not the individual leader'
   backup.currentGame.players[1].totalScore=36
   backup.currentGame.players[2].totalScore=-10
   backup.currentGame.players[3].totalScore=1
-  games.importData(JSON.stringify(backup))
+  await games.importData(JSON.stringify(backup))
   const result=await games.addRound(game.id,{scores:[
     {playerId:game.players[0].id,bid:4,made:true},
     {playerId:game.players[1].id,bid:5,made:true},
@@ -185,6 +188,109 @@ test('editing a saved hand replays its scores and standings',async()=>{
   assert.equal(updated.roundCount,2)
   assert.equal(updated.rounds[1].note,'corrected')
   assert.deepEqual(updated.rounds[1].inputData.scores.map(item=>item.points),[0,12,12,12])
+})
+
+function scores(game,values){
+  return {scores:game.players.map((p,i)=>({playerId:p.id,points:values[i]}))}
+}
+
+test('replacing a game is atomic on validation, quota and revision failures',async()=>{
+  const old=await games.createGame(createRequest('custom'))
+  const added=await games.addRound(old.id,scores(old,[5,9]))
+  const current=await games.getGame(old.id)
+  const next=createRequest('custom')
+  await assert.rejects(games.createGame(next,old),/changed/)
+  const invalid=createRequest('custom')
+  invalid.players[0].name='a'.repeat(61)
+  await assert.rejects(games.createGame(invalid,current),/60 characters/)
+  const setItem=localStorage.setItem
+  try{
+    localStorage.setItem=()=>{throw new DOMException('full','QuotaExceededError')}
+    await assert.rejects(games.createGame(next,current),/full/)
+  }finally{localStorage.setItem=setItem}
+  assert.equal((await games.getGame(old.id)).rounds[0].id,added.round.id)
+  const created=await games.createGame(next,current)
+  assert.equal((await games.listGames({})).items[0].id,created.id)
+  assert.equal((await games.getGame(old.id)).status,'FINISHED')
+  await assert.rejects(games.undoRound(old.id),/changed/)
+  assert.equal((await games.getGame(created.id)).status,'ACTIVE')
+})
+
+test('overlapping adds serialize and stale undo cannot subtract twice',async()=>{
+  const game=await games.createGame(createRequest('custom'))
+  await Promise.all([games.addRound(game.id,scores(game,[1,3])),games.addRound(game.id,scores(game,[7,1]))])
+  const saved=await games.getGame(game.id)
+  assert.equal(saved.roundCount,2)
+  assert.deepEqual(saved.standings.map(s=>s.total),[8,4])
+  const undo=()=>games.undoRound(game.id,saved.rounds[0].id,saved.updatedAt)
+  await undo()
+  await assert.rejects(undo(),/changed/)
+  assert.equal((await games.getGame(game.id)).roundCount,1)
+})
+
+test('editing a manually finished game preserves completion and other active game',async()=>{
+  const a=await games.createGame(createRequest('custom'))
+  const hand=scores(a,[10,5])
+  const {round}=await games.addRound(a.id,hand)
+  await games.setStatus(a.id,'FINISHED')
+  const b=await games.createGame(createRequest('custom'))
+  const edited=await games.updateRound(a.id,round.id,{...hand,note:'fixed'})
+  assert.equal(edited.status,'FINISHED')
+  assert.equal((await games.getGame(b.id)).status,'ACTIVE')
+})
+
+test('partnership winners are independent of individual rankings on dashboard and scoreboard',async()=>{
+  const g=await games.createGame({...createRequest('leekha-team'),targetScore:20})
+  await games.addRound(g.id,scores(g,[20,7,0,9]))
+  const page=await games.listGames({status:'FINISHED'})
+  assert.equal(page.items[0].standings[0].name,'P3')
+  assert.equal(gameResult(page.items[0]).name,'P2 & P4')
+  assert.equal(gameResult(await games.getGame(g.id)).name,'P2 & P4')
+})
+
+test('three-team loss ranks survivors by score, with shared first place for ties',async()=>{
+  const setup={...createRequest('custom'),teamMode:true,scoreMode:'TEAM',scoreDirection:'LOW_WINS',
+    thresholdRule:'LOSE_AT_OR_ABOVE',targetScore:10,players:[1,2,3].map(n=>({name:'P'+n,teamNumber:n}))}
+  for(const [points,names] of [[[10,9,1],'P3'],[[10,1,1],'P2 & P3']]){
+    const g=await games.createGame(setup)
+    await games.addRound(g.id,{scores:points.map((points,i)=>({points,teamNumber:i+1}))})
+    const game=await games.getGame(g.id)
+    assert.equal(gameResult(game).name,names)
+    if(points[1]===1)assert.deepEqual(game.standings.map(s=>s.position),[1,1,3])
+  }
+})
+
+test('team scoring rejects duplicate partners, and counts respect individual bounds',async()=>{
+  const game=await games.createGame(createRequest('belote'))
+  await assert.rejects(games.addRound(game.id,{scores:[0,2].map(i=>({playerId:game.players[i].id,cardPoints:81,bonusPoints:0}))}),/per team/)
+  await assert.rejects(games.addRound(game.id,{scores:[163,-1].map((cardPoints,i)=>({teamNumber:i+1,cardPoints,bonusPoints:0}))}),/Card points/)
+  await games.deleteGame(game.id)
+  const trex=await games.createGame(createRequest('trex'))
+  await assert.rejects(games.addRound(trex.id,{ruleCode:'QUEENS',scores:trex.players.map((p,i)=>({playerId:p.id,queens:[5,-1,0,0][i]}))}),/Queens/)
+})
+
+test('setup requires positive automatic targets and separate opponents',async()=>{
+  const request=createRequest('custom')
+  for(const targetScore of [null,0,-1]){
+    await assert.rejects(games.createGame({...request,targetScore,thresholdRule:'WIN_AT_OR_ABOVE'}),/positive target/)
+  }
+  await assert.rejects(games.createGame({...request,teamMode:true,scoreMode:'TEAM',players:request.players.map(p=>({...p,teamNumber:1}))}),/two teams/)
+})
+
+test('bad local state remains recoverable and cannot be silently overwritten',async()=>{
+  localStorage.setItem('levant-score:local:v2','truncated')
+  await assert.rejects(games.createGame(createRequest('custom')),/backup/)
+  assert.equal(games.exportData(),'truncated')
+})
+
+test('round payload excludes inactive blank fields and supports signed and pending scores',()=>{
+  const players=[{key:'a',playerIds:['id'],teamNumber:1}]
+  const entries={a:{points:-3,cardPoints:0,cardsLeft:'',bid:2,queens:3}}
+  const request=code=>roundRequestFor({presetCode:code,scoreMode:'INDIVIDUAL'},players,entries,{ruleCode:'QUEENS'})
+  assert.deepEqual(request('custom'),{scores:[{playerId:'id',points:-3}]})
+  assert.deepEqual(request('trex'),{ruleCode:'QUEENS',scores:[{playerId:'id',queens:3}]})
+  assert.deepEqual(request('chinese'),{scores:[{playerId:'id',cardsLeft:null}]})
+  assert.match(gameError('Tarneeb bids must be from 7 to 13',true),/طرنيب/)
 })
 
 function createRequest(code){

@@ -91,6 +91,19 @@ async fn auth_game_round_validation_and_delete_work_end_to_end(pool: sqlx::PgPoo
     assert_eq!(edited.1["standings"][1]["total"], 0);
     assert_eq!(edited.1["rounds"][0]["inputData"]["bid"], 7);
 
+    let undo_path = format!("/api/games/{id}/rounds/latest?expectedRoundId={round_id}");
+    let (first, second) = tokio::join!(
+        send(&app, "DELETE", &undo_path, Some(&token), None),
+        send(&app, "DELETE", &undo_path, Some(&token), None),
+    );
+    let statuses = [first.0, second.0];
+    assert!(statuses.contains(&StatusCode::OK));
+    assert!(statuses.contains(&StatusCode::CONFLICT));
+    let after = send(&app, "GET", &format!("/api/games/{id}"), Some(&token), None).await;
+    assert_eq!(after.1["roundCount"], 0);
+    assert_eq!(after.1["standings"][0]["total"], 0);
+    assert_eq!(after.1["standings"][1]["total"], 0);
+
     let deleted = send(
         &app,
         "DELETE",

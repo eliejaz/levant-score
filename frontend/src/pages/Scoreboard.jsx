@@ -1,12 +1,15 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { ArrowLeft, Check, ChevronDown, ChevronUp, Crown, Eye, Flag, History, Minus, Pencil, Plus, RefreshCw, RotateCcw, Trash2, Trophy, X } from 'lucide-react'
-import { ClearingNumberInput } from '../components/ScoreInput'
+import { RoundNumberInput } from '../components/ScoreInput'
+import Modal from '../components/Modal'
+import { roundRequestFor } from '../lib/roundRequest'
+import { gameError } from '../lib/gameError'
 import Shell from '../components/Shell'
 import Loading from '../components/Loading'
 import { gameRepository } from '../lib/gameRepository'
 import { evaluateRound } from '../lib/rulesEngine'
-import { calculateStandings } from '../lib/standings'
+import { calculateStandings, gameResult } from '../lib/standings'
 import { calculateRoundTotals } from '../lib/roundHistory'
 import { useLanguage } from '../lib/language'
 
@@ -18,25 +21,43 @@ export default function Scoreboard() {
   const [game,setGame]=useState(null); const [error,setError]=useState(''); const [modal,setModal]=useState(false); const [editingRound,setEditingRound]=useState(null); const [deleteOpen,setDeleteOpen]=useState(false); const [busy,setBusy]=useState(false); const [loadingMore,setLoadingMore]=useState(false); const [expanded,setExpanded]=useState(null)
   useEffect(()=>{
     let active=true
-    setGame(null); setError('')
+    setGame(null); setError(''); setModal(false); setEditingRound(null); setExpanded(null); setDeleteOpen(false)
     gameRepository.getGame(id).then(data=>{if(active)setGame(normalizeGame(data))}).catch(e=>{if(active)setError(e.message)})
     return ()=>{active=false}
   },[id])
+  const totalsAfterRound=useMemo(()=>game?calculateRoundTotals(game):{},[game?.rounds,game?.standings])
   const applyMutation=(mutation,kind)=>setGame(current=>{
+    if(!current||current.id!==id)return current
     if(mutation.id&&mutation.players&&mutation.rounds) return normalizeGame(mutation)
     let rounds=current.rounds
-    if(kind==='add'&&mutation.round) rounds=[mutation.round,...rounds].slice(0,HISTORY_PAGE_SIZE)
+    if(kind==='add'&&mutation.round) rounds=[mutation.round,...rounds].slice(0,Math.max(HISTORY_PAGE_SIZE,rounds.length))
     if(kind==='undo'&&mutation.removedRoundId) rounds=rounds.filter(round=>round.id!==mutation.removedRoundId)
     return {...current,status:mutation.status,standings:mutation.standings,outcome:mutation.outcome??null,roundCount:mutation.roundCount,updatedAt:mutation.updatedAt,rounds,hasMoreRounds:mutation.roundCount>rounds.length}
   })
   const action=async(fn,kind)=>{setBusy(true);setError('');try{const mutation=await fn();applyMutation(mutation,kind);return true}catch(e){setError(e.message);return false}finally{setBusy(false)}}
-  const openAddRound=()=>{setEditingRound(null);setModal(true)}
-  const openEditRound=round=>{setEditingRound(round);setModal(true)}
-  const closeRoundModal=()=>{if(!busy){setModal(false);setEditingRound(null)}}
-  const undo=()=>action(()=>gameRepository.undoRound(id),'undo')
-  const toggleStatus=()=>action(()=>gameRepository.setStatus(id,game.status==='ACTIVE'?'FINISHED':'ACTIVE'))
-  const loadMore=async()=>{const before=game.rounds.at(-1)?.roundNumber;if(!before)return;setLoadingMore(true);setError('');try{const page=await gameRepository.listRounds(id,{beforeRound:before,limit:HISTORY_PAGE_SIZE});setGame(current=>({...current,rounds:[...current.rounds,...page.items.filter(item=>!current.rounds.some(round=>round.id===item.id))],hasMoreRounds:page.hasMore}))}catch(e){setError(e.message)}finally{setLoadingMore(false)}}
-  const rematch=async()=>{setBusy(true);setError('');try{const next=await gameRepository.rematchGame(id);nav(`/games/${next.id}`)}catch(e){setError(e.message)}finally{setBusy(false)}}
+  const openAddRound=()=>{setError('');setEditingRound(null);setModal(true)}
+  const openEditRound=round=>{setError('');setEditingRound(round);setModal(true)}
+  const closeRoundModal=()=>{if(!busy){setError('');setModal(false);setEditingRound(null)}}
+  const undo=async()=>{
+    const latest=game.rounds[0]
+    if(!latest)return
+    const saved=await action(()=>gameRepository.undoRound(id,latest.id,game.updatedAt),'undo')
+    if(saved&&game.rounds.length===1&&game.hasMoreRounds)await loadMore(null)
+  }
+  const toggleStatus=()=>action(()=>gameRepository.setStatus(id,game.status==='ACTIVE'?'FINISHED':'ACTIVE',game.updatedAt))
+  const loadMore=async(before=game.rounds.at(-1)?.roundNumber)=>{
+    setLoadingMore(true)
+    setError('')
+    try{
+      const page=await gameRepository.listRounds(id,{beforeRound:before,limit:HISTORY_PAGE_SIZE})
+      setGame(current=>{
+        if(current?.id!==id||current.rounds.at(-1)?.roundNumber!==(before??undefined))return current
+        const existing=new Set(current.rounds.map(round=>round.id))
+        return {...current,rounds:[...current.rounds,...page.items.filter(item=>!existing.has(item.id))],hasMoreRounds:page.hasMore}
+      })
+    }catch(e){setError(e.message)}finally{setLoadingMore(false)}
+  }
+  const rematch=async()=>{setBusy(true);setError('');try{const next=await gameRepository.rematchGame(id,game.updatedAt);nav(`/games/${next.id}`)}catch(e){setError(e.message)}finally{setBusy(false)}}
   const deleteGame=async()=>{setBusy(true);setError('');try{await gameRepository.deleteGame(id);nav('/dashboard',{replace:true})}catch(e){setError(e.message);setDeleteOpen(false)}finally{setBusy(false)}}
   if(!game)return <Shell compact><div className="page-container"><button className="text-back" onClick={()=>nav('/dashboard')}><ArrowLeft size={18}/>{t.back}</button>{error?<div className="empty-state">{error}</div>:<Loading/>}</div></Shell>
 
@@ -45,29 +66,29 @@ export default function Scoreboard() {
   const triggerPlayer=outcome?.triggerPlayerId?game.players.find(player=>player.id===outcome.triggerPlayerId):null
   const thresholdLoser=outcome?.reason==='LOSE_AT_OR_ABOVE'&&triggerPlayer
     ? game.standings.find(standing=>standing.playerIds?.includes(triggerPlayer.id)) : null
-  const automaticResult=game.status==='FINISHED'&&Boolean(outcome)
-  const winnerName=outcome?namesForPlayers(game,outcome.winnerPlayerIds):leader?.name
+  const result=gameResult(game)
+  const automaticResult=result.automatic
   const dangerScore=thresholdLoser?.total??game.standings[game.standings.length-1]?.total??0
-  const totalsAfterRound=calculateRoundTotals(game)
+  const highlighted=new Set(result.rows.map(row=>row.key))
 
   return <Shell compact><div className="scoreboard">
-    <section className="score-hero"><div className="page-container"><button className="hero-back" onClick={()=>nav('/dashboard')}><ArrowLeft size={18}/>{t.home}</button><div className="score-title-row"><div><div className="game-meta"><span className={`status-pill ${game.status.toLowerCase()}`}>{game.status==='ACTIVE'?t.live:t.finished}</span><span>{game.presetName}</span><span>•</span><span>{game.roundCount}{game.roundLimit?` / ${game.roundLimit}`:''} {t.rounds}</span></div><h1>{game.title}</h1></div><div className="score-actions">{game.status==='FINISHED'&&<button className="hero-secondary rematch-button" onClick={rematch} disabled={busy}><RefreshCw size={17}/>{t.playAgain}</button>}{hasRounds&&game.status==='ACTIVE'&&<button className="hero-secondary" onClick={undo} disabled={busy}><RotateCcw size={17}/>{t.undo}</button>}<button className="hero-secondary" onClick={toggleStatus} disabled={busy}><Flag size={17}/>{game.status==='ACTIVE'?t.finish:t.reopen}</button><button className="hero-secondary delete-game-button" onClick={()=>setDeleteOpen(true)} disabled={busy} title={t.deleteGame} aria-label={t.deleteGame}><Trash2 size={17}/><span>{t.deleteGame}</span></button></div></div>
+    <section className="score-hero"><div className="page-container"><button className="hero-back" onClick={()=>nav('/dashboard')}><ArrowLeft size={18}/>{t.home}</button><div className="score-title-row"><div><div className="game-meta"><span className={`status-pill ${game.status.toLowerCase()}`}>{game.status==='ACTIVE'?t.live:t.finished}</span><span>{game.presetName}</span><span>•</span><span>{game.roundCount}{game.roundLimit?` / ${game.roundLimit}`:''} {t.rounds}</span></div><h1>{game.title}</h1></div><div className="score-actions">{game.status==='FINISHED'&&<button className="hero-secondary rematch-button" onClick={rematch} disabled={busy}><RefreshCw size={17}/>{t.playAgain}</button>}{hasRounds&&game.status==='ACTIVE'&&<button className="hero-secondary" onClick={undo} disabled={busy||loadingMore||!game.rounds.length}><RotateCcw size={17}/>{t.undo}</button>}<button className="hero-secondary" onClick={toggleStatus} disabled={busy}><Flag size={17}/>{game.status==='ACTIVE'?t.finish:t.reopen}</button><button className="hero-secondary delete-game-button" onClick={()=>setDeleteOpen(true)} disabled={busy} title={t.deleteGame} aria-label={t.deleteGame}><Trash2 size={17}/><span>{t.deleteGame}</span></button></div></div>
       {leader&&hasRounds&&(automaticResult
-        ? <div className="leader-banner game-over-banner"><div className="leader-crown"><Trophy size={24}/></div><div><small>{t.gameOver}</small><strong>{winnerName} {t.wins}</strong></div>{outcome.reason.startsWith('400_SLAM')?<div className="result-reason">{triggerPlayer?.name} {outcome.reason==='400_SLAM_MADE'?(ar?'نجح بطلب ١٣':'made bid 13'):(ar?'خسر طلب ١٣':'missed bid 13')}</div>:thresholdLoser?<div className="result-reason">{thresholdLoser.name} {t.reached} {game.targetScore}</div>:outcome.reason==='ROUND_LIMIT'&&<div className="result-reason">{game.roundCount} / {game.roundLimit} {t.rounds}</div>}</div>
-        : <div className="leader-banner"><div className="leader-crown"><Crown size={24}/></div><div><small>{t.leading}</small><strong>{leader.name}</strong></div><div className="leader-score"><b>{leader.total}</b><span>{t.points}</span></div>{game.targetScore!=null&&<div className="target-progress"><span>{game.thresholdRule==='LOSE_AT_OR_ABOVE'?t.losingLimit:t.targetLabel} {game.targetScore}</span><div><i style={{width:`${Math.min(100,Math.abs((game.thresholdRule==='LOSE_AT_OR_ABOVE'?dangerScore:leader.total)/game.targetScore*100))}%`}}/></div></div>}</div>)}
+        ? <div className="leader-banner game-over-banner"><div className="leader-crown"><Trophy size={24}/></div><div><small>{t.gameOver} · {t.winner}</small><strong>{result.name}</strong></div>{outcome.reason.startsWith('400_SLAM')?<div className="result-reason">{triggerPlayer?.name} {outcome.reason==='400_SLAM_MADE'?(ar?'نجح بطلب ١٣':'made bid 13'):(ar?'خسر طلب ١٣':'missed bid 13')}</div>:thresholdLoser?<div className="result-reason">{thresholdLoser.name} {t.reached} {game.targetScore}</div>:outcome.reason==='ROUND_LIMIT'&&<div className="result-reason">{game.roundCount} / {game.roundLimit} {t.rounds}</div>}</div>
+        : <div className="leader-banner"><div className="leader-crown"><Crown size={24}/></div><div><small>{t.leading}</small><strong>{result.name}</strong></div><div className="leader-score"><b>{leader.total}</b><span>{t.points}</span></div>{game.targetScore!=null&&<div className="target-progress"><span>{game.thresholdRule==='LOSE_AT_OR_ABOVE'?t.losingLimit:t.targetLabel} {game.targetScore}</span><div><i style={{width:`${Math.min(100,Math.abs((game.thresholdRule==='LOSE_AT_OR_ABOVE'?dangerScore:leader.total)/game.targetScore*100))}%`}}/></div></div>}</div>)}
       </div></section>
-    <div className="page-container score-content"><section className="standings-section"><div className="section-label"><span className="eyebrow green">{ar?'الترتيب':'STANDINGS'}</span><p>{game.scoreDirection==='HIGH_WINS'?t.highWins:t.lowWins}</p></div><div className="standings-grid">{game.standings.map((s,i)=><div className={`standing-card ${i===0&&hasRounds?'first':''} ${thresholdLoser?.key===s.key?'limit-reached':''}`} key={s.key}><div className="rank">{hasRounds&&i===0?<Trophy size={18}/>:i+1}</div><div className="standing-avatar">{s.name.slice(0,1).toUpperCase()}</div><div className="standing-name"><strong>{s.name}</strong>{game.teamMode&&<small>{ar?`فريق ${s.teamNumber}`:`Team ${s.teamNumber}`}</small>}</div><div className="standing-total"><b>{s.total}</b><small>{t.points}</small></div></div>)}</div>
+    <div className="page-container score-content"><section className="standings-section"><div className="section-label"><span className="eyebrow green">{ar?'الترتيب':'STANDINGS'}</span><p>{game.scoreDirection==='HIGH_WINS'?t.highWins:t.lowWins}</p></div><div className="standings-grid">{game.standings.map((s,i)=><div className={`standing-card ${highlighted.has(s.key)?'first':''} ${thresholdLoser?.key===s.key?'limit-reached':''}`} key={s.key}><div className="rank">{highlighted.has(s.key)?<Trophy size={18}/>:s.position}</div><div className="standing-avatar">{s.name.slice(0,1).toUpperCase()}</div><div className="standing-name"><strong>{s.name}</strong>{game.teamMode&&<small>{ar?`فريق ${s.teamNumber}`:`Team ${s.teamNumber}`}</small>}</div><div className="standing-total"><b>{s.total}</b><small>{t.points}</small></div></div>)}</div>
       {game.status==='ACTIVE'&&<button className="add-round-main" onClick={openAddRound}><span><Plus size={25}/></span><div><strong>{t.addRound}</strong><small>{game.scoreMode==='INDIVIDUAL'?(ar?'سجّل نتيجة كل لاعب':'Enter a score for every player'):(ar?'سجّل نتيجة كل فريق':'Enter a score for each team')}</small></div></button>}</section>
-      <section className="history-section"><div className="history-head"><div><span className="eyebrow green">{t.history}</span><h2>{ar?'كل توزيعة، محفوظة.':'Every hand, remembered.'}</h2></div><History size={25}/></div>{!hasRounds?<div className="no-rounds"><span>♠</span><p>{t.noRounds}</p></div>:<><div className="round-list">{game.rounds.map(r=><div className={`round-row ${expanded===r.id?'expanded':''}`} key={r.id}><button onClick={()=>setExpanded(expanded===r.id?null:r.id)}><span className="round-number">{r.roundNumber}</span><div className="round-copy"><strong>{t.round} {r.roundNumber}</strong><small>{r.note||new Date(r.createdAt).toLocaleTimeString(lang==='ar'?'ar-LB':'en-LB',{hour:'2-digit',minute:'2-digit'})}</small></div><div className="round-preview">{r.scores.map(s=><span key={s.key} title={`${s.name}: ${totalsAfterRound[r.id]?.[s.key]??s.points}`}><i>{initials(s.name)}</i><b className={(totalsAfterRound[r.id]?.[s.key]??s.points)<0?'negative':''}>{totalsAfterRound[r.id]?.[s.key]??s.points}</b><em className={s.points<0?'negative':''}>{s.points>0?'+':''}{s.points}</em></span>)}</div>{expanded===r.id?<ChevronUp size={18}/>:<ChevronDown size={18}/>}</button>{expanded===r.id&&<div className="round-details"><div className="round-details-head"><span>{game.scoreMode==='TEAM'?(ar?'الفريق':'Team'):(ar?'اللاعب':'Player')}</span><span>{ar?'التوزيعة':'This hand'}</span><span>{ar?'المجموع':'Total'}</span></div>{r.scores.map(s=><div className="round-score-detail" key={s.key}><strong>{s.name}</strong><b className={s.points<0?'negative':''}>{s.points>0?'+':''}{s.points}</b><b className={(totalsAfterRound[r.id]?.[s.key]??s.points)<0?'negative':''}>{totalsAfterRound[r.id]?.[s.key]??s.points}</b></div>)}{r.inputData?<button type="button" className="edit-round-button" onClick={()=>openEditRound(r)}><Pencil size={15}/>{ar?'تعديل التوزيعة':'Edit hand'}</button>:<small className="legacy-round-note">{ar?'يمكن تعديل التوزيعات الجديدة فقط.':'Only newly saved hands can be edited.'}</small>}</div>}</div>)}</div>{game.hasMoreRounds&&<button type="button" className="secondary-button history-load-more" onClick={loadMore} disabled={loadingMore}>{loadingMore?'…':ar?'تحميل توزيعات أقدم':'Load older hands'}</button>}</>}</section>
-      {error&&<div className="form-error floating-error">{error}</div>}
+      <section className="history-section"><div className="history-head"><div><span className="eyebrow green">{t.history}</span><h2>{ar?'كل توزيعة، محفوظة.':'Every hand, remembered.'}</h2></div><History size={25}/></div>{!hasRounds?<div className="no-rounds"><span>♠</span><p>{t.noRounds}</p></div>:<><div className="round-list">{game.rounds.map(r=><div className={`round-row ${expanded===r.id?'expanded':''}`} key={r.id}><button onClick={()=>setExpanded(expanded===r.id?null:r.id)}><span className="round-number">{r.roundNumber}</span><div className="round-copy"><strong>{t.round} {r.roundNumber}</strong><small>{r.note||new Date(r.createdAt).toLocaleTimeString(lang==='ar'?'ar-LB':'en-LB',{hour:'2-digit',minute:'2-digit'})}</small></div><div className="round-preview">{r.scores.map(s=><span key={s.key} title={`${s.name}: ${totalsAfterRound[r.id]?.[s.key]??s.points}`}><i>{initials(s.name)}</i><b className={(totalsAfterRound[r.id]?.[s.key]??s.points)<0?'negative':''}>{totalsAfterRound[r.id]?.[s.key]??s.points}</b><em className={s.points<0?'negative':''}>{s.points>0?'+':''}{s.points}</em></span>)}</div>{expanded===r.id?<ChevronUp size={18}/>:<ChevronDown size={18}/>}</button>{expanded===r.id&&<div className="round-details"><div className="round-details-head"><span>{game.scoreMode==='TEAM'?(ar?'الفريق':'Team'):(ar?'اللاعب':'Player')}</span><span>{ar?'التوزيعة':'This hand'}</span><span>{ar?'المجموع':'Total'}</span></div>{r.scores.map(s=><div className="round-score-detail" key={s.key}><strong>{s.name}</strong><b className={s.points<0?'negative':''}>{s.points>0?'+':''}{s.points}</b><b className={(totalsAfterRound[r.id]?.[s.key]??s.points)<0?'negative':''}>{totalsAfterRound[r.id]?.[s.key]??s.points}</b></div>)}{r.inputData?<button type="button" className="edit-round-button" onClick={()=>openEditRound(r)}><Pencil size={15}/>{ar?'تعديل التوزيعة':'Edit hand'}</button>:<small className="legacy-round-note">{ar?'يمكن تعديل التوزيعات الجديدة فقط.':'Only newly saved hands can be edited.'}</small>}</div>}</div>)}</div>{game.hasMoreRounds&&<button type="button" className="secondary-button history-load-more" onClick={()=>loadMore()} disabled={loadingMore}>{loadingMore?'…':ar?'تحميل توزيعات أقدم':'Load older hands'}</button>}</>}</section>
+      {error&&!modal&&<div role="alert" className="form-error floating-error">{gameError(error,ar)}</div>}
     </div>
     {game.status==='ACTIVE'&&<button className="mobile-add-score" onClick={openAddRound}><Plus size={23}/><span>{t.addRound}</span></button>}
-    {modal&&<RoundModal game={game} round={editingRound} t={t} ar={ar} onClose={closeRoundModal} onSave={async body=>{const saved=editingRound?await action(()=>gameRepository.updateRound(id,editingRound.id,body),'edit'):await action(()=>gameRepository.addRound(id,body),'add');if(saved){setModal(false);setEditingRound(null)}}} busy={busy}/>}
-    {deleteOpen&&<div className="modal-backdrop" onMouseDown={e=>!busy&&e.target===e.currentTarget&&setDeleteOpen(false)}><section className="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="delete-game-title"><div className="confirm-danger-icon"><Trash2 size={24}/></div><h2 id="delete-game-title">{t.deleteGame}</h2><p>{t.deleteGameMessage}</p><div className="confirm-actions"><button type="button" className="secondary-button" onClick={()=>setDeleteOpen(false)} disabled={busy}>{t.cancel}</button><button type="button" className="danger-button" onClick={deleteGame} disabled={busy}>{busy?<span className="button-spinner"/>:<><Trash2 size={18}/>{t.deleteForever}</>}</button></div></section></div>}
+    {modal&&<RoundModal saveError={error} game={game} round={editingRound} t={t} ar={ar} onClose={closeRoundModal} onSave={async body=>{const saved=editingRound?await action(()=>gameRepository.updateRound(id,editingRound.id,body,game.updatedAt),'edit'):await action(()=>gameRepository.addRound(id,body,game.updatedAt),'add');if(saved){setModal(false);setEditingRound(null)}}} busy={busy}/>}
+    {deleteOpen&&<Modal labelledBy="delete-game-title" onClose={()=>!busy&&setDeleteOpen(false)}><section className="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="delete-game-title"><div className="confirm-danger-icon"><Trash2 size={24}/></div><h2 id="delete-game-title">{t.deleteGame}</h2><p>{t.deleteGameMessage}</p><div className="confirm-actions"><button type="button" className="secondary-button" onClick={()=>setDeleteOpen(false)} disabled={busy}>{t.cancel}</button><button type="button" className="danger-button" onClick={deleteGame} disabled={busy}>{busy?<span className="button-spinner"/>:<><Trash2 size={18}/>{t.deleteForever}</>}</button></div></section></Modal>}
   </div></Shell>
 }
 
-function RoundModal({game,round,t,ar,onClose,onSave,busy}) {
+function RoundModal({saveError,game,round,t,ar,onClose,onSave,busy}) {
   const initialRequest=round?.inputData
   const scoringGame=useMemo(()=>round?gameBeforeRound(game,round):game,[game,round])
   const participants=game.scoreMode==='TEAM'
@@ -75,8 +96,8 @@ function RoundModal({game,round,t,ar,onClose,onSave,busy}) {
     : game.players.map(p=>({key:p.id,name:p.name,playerIds:[p.id],teamNumber:p.teamNumber}))
   const initialEntry=p=>({points:0,bid:min400Bid(scoringGame,p),made:true,kingHearts:0,queens:0,diamonds:0,tricks:0,finishPosition:participants.indexOf(p)+1,cardPoints:0,bonusPoints:0,basras:0,majority:false,cardsLeft:'',jokers:0})
   const savedEntry=p=>initialRequest?.scores?.find(score=>game.scoreMode==='TEAM'?Number(score.teamNumber)===Number(p.teamNumber):score.playerId===p.playerIds[0])
-  const [entries,setEntries]=useState(Object.fromEntries(participants.map(p=>[p.key,{...initialEntry(p),...savedEntry(p)}])))
-  const [note,setNote]=useState(initialRequest?.note||''); const [ruleCode,setRuleCode]=useState(initialRequest?.ruleCode||(game.presetCode==='trex-complex'?'COMPLEX':'KING'))
+  const [entries,setEntries]=useState(Object.fromEntries(participants.map(p=>[p.key,{...initialEntry(p),...Object.fromEntries(Object.entries(savedEntry(p)??{}).filter(([,v])=>v!=null))}])))
+  const [note,setNote]=useState(initialRequest?.note||''); const [ruleCode,setRuleCode]=useState(()=>initialRequest?.ruleCode||(game.presetCode.startsWith('trex')?trexContracts(game.presetCode,ar).find(c=>game.rounds.filter(r=>r.ruleCode===c.code).length<4)?.code:null)||'KING')
   const [bidderTeam,setBidderTeam]=useState(initialRequest?.bidderTeam??participants[0]?.teamNumber??1); const [contractBid,setContractBid]=useState(initialRequest?.bid??7); const [contractTricks,setContractTricks]=useState(initialRequest?.tricks??7)
   const firstPlayerId=participants[0]?.playerIds[0]??''
   const [openLeekha,setOpenLeekha]=useState({
@@ -85,45 +106,61 @@ function RoundModal({game,round,t,ar,onClose,onSave,busy}) {
   })
   const updateOpenLeekha=(card,change)=>setOpenLeekha(current=>({...current,[card]:{...current[card],...change}}))
   const [quatorzeWinner,setQuatorzeWinner]=useState(initialRequest?.quatorzeWinnerPlayerId??''); const [quatorzeAllAtOnce,setQuatorzeAllAtOnce]=useState(Boolean(initialRequest?.quatorzeAllAtOnce))
-  const [validation,setValidation]=useState({ok:false,error:null,result:null})
+  const [checked,setValidation]=useState({ok:false,error:null,result:null})
   const field=(key,name,value)=>setEntries(current=>({...current,[key]:{...current[key],[name]:value===''?'':Number(value)}}))
   const toggle=(key,name,value)=>setEntries(current=>({...current,[key]:{...current[key],[name]:value}}))
   const chooseChineseWinner=key=>setEntries(current=>Object.fromEntries(Object.entries(current).map(([entryKey,entry])=>[entryKey,{...entry,cardsLeft:entryKey===key?0:Number(entry.cardsLeft)===0?'':entry.cardsLeft}])))
-  const scoreInputs=participants.map(p=>({
-    ...(game.scoreMode==='TEAM'?{teamNumber:p.teamNumber}:{playerId:p.playerIds[0]}),
-    ...entries[p.key], points:Number(entries[p.key].points||0)
-  }))
-  const roundRequest={note,ruleCode,bidderTeam,bid:Number(contractBid),tricks:Number(contractTricks),leekhaShownByPlayerId:openLeekha.queen.shown?openLeekha.queen.shownBy:null,leekhaCapturedByPlayerId:openLeekha.queen.shown?openLeekha.queen.capturedBy:null,leekhaTenDiamondsShownByPlayerId:openLeekha.tenDiamonds.shown?openLeekha.tenDiamonds.shownBy:null,leekhaTenDiamondsCapturedByPlayerId:openLeekha.tenDiamonds.shown?openLeekha.tenDiamonds.capturedBy:null,quatorzeWinnerPlayerId:game.presetCode==='quatorze'?quatorzeWinner:null,quatorzeAllAtOnce:game.presetCode==='quatorze'?quatorzeAllAtOnce:null,scores:scoreInputs}
+  const options={ruleCode,bidderTeam,contractBid,contractTricks,openLeekha,quatorzeWinner,quatorzeAllAtOnce}
+  const roundRequest=roundRequestFor(game,participants,entries,options)
   const requestKey=JSON.stringify(roundRequest)
-  useEffect(()=>{let active=true;setValidation({ok:false,error:null,result:null});evaluateRound(scoringGame,roundRequest).then(result=>{if(active)setValidation({ok:true,error:null,result})}).catch(error=>{if(active)setValidation({ok:false,error:error.message,result:null})});return()=>{active=false}},[scoringGame,requestKey])
-  const submit=e=>{e.preventDefault();if(validation.ok)onSave(roundRequest)}
-  const helper=roundHelper(scoringGame,participants,entries,{ruleCode,bidderTeam,contractBid,contractTricks,openLeekha,quatorzeWinner,quatorzeAllAtOnce},ar)
-  return <div className="modal-backdrop" onMouseDown={e=>e.target===e.currentTarget&&onClose()}><div className="round-modal"><div className="modal-head"><div><span className="eyebrow green">{t.round} {round?.roundNumber??game.roundCount+1}{game.roundLimit?` / ${game.roundLimit}`:''}</span><h2>{round?(ar?'تعديل التوزيعة':'Edit hand'):roundTitle(game,ar)}</h2></div><button onClick={onClose}><X size={22}/></button></div><form onSubmit={submit}>
-    <div className={`rule-helper ${validation.ok?'ready':'waiting'}`}><strong>{helper.title}</strong><span>{helper.text}</span>{validation.error&&<small>{validation.error}</small>}</div>
+  const validation=checked.key===requestKey?checked:{ok:false}
+  useEffect(()=>{
+    let active=true
+    evaluateRound(scoringGame,JSON.parse(requestKey))
+      .then(result=>{if(active)setValidation({key:requestKey,ok:true,result})})
+      .catch(error=>{if(active)setValidation({key:requestKey,ok:false,error:error.message})})
+    return ()=>{active=false}
+  },[scoringGame,requestKey])
+  const submit=e=>{e.preventDefault();if(validation.ok&&!busy)onSave({...roundRequest,note})}
+  const helper=roundHelper(scoringGame,participants,entries,options,ar)
+  return <Modal labelledBy="round-title" onClose={onClose}><div className="round-modal"><div className="modal-head"><div><span className="eyebrow green">{t.round} {round?.roundNumber??game.roundCount+1}{game.roundLimit?` / ${game.roundLimit}`:''}</span><h2 id="round-title">{round?(ar?'تعديل التوزيعة':'Edit hand'):roundTitle(game,ar)}</h2></div><button aria-label={t.cancel} onClick={onClose}><X size={22}/></button></div><form onSubmit={submit}>
+    <div className={`rule-helper ${validation.ok?'ready':'waiting'}`}><strong>{helper.title}</strong><span>{helper.text}</span>{validation.error&&<small role="status">{gameError(validation.error,ar)}</small>}</div>
     {isShownLeekha(game.presetCode)&&<ShownLeekhaControls participants={participants} cards={openLeekha} updateCard={updateOpenLeekha} ar={ar}/>}
     {game.presetCode==='chinese'&&<ChineseGuide ar={ar}/>}
     {game.presetCode==='quatorze'&&<QuatorzeGuide allAtOnce={quatorzeAllAtOnce} setAllAtOnce={setQuatorzeAllAtOnce} ar={ar}/>}
     {(game.presetCode==='trex'||game.presetCode==='trex-complex')&&<label className="contract-picker">{ar?'العقد':'Contract'}<select value={ruleCode} onChange={e=>setRuleCode(e.target.value)}>{trexContracts(game.presetCode,ar).map(c=><option key={c.code} value={c.code} disabled={game.rounds.filter(r=>r.id!==round?.id&&r.ruleCode===c.code).length>=4}>{c.label}</option>)}</select></label>}
-    {game.presetCode==='tarneeb'&&<div className="contract-grid"><label>{ar?'الفريق الطالب':'Bidder team'}<select value={bidderTeam} onChange={e=>setBidderTeam(Number(e.target.value))}>{participants.map(p=><option key={p.key} value={p.teamNumber}>{p.name}</option>)}</select></label><label>{ar?'الطلب':'Bid'}<ClearingNumberInput min="7" max="13" value={contractBid} onChange={setContractBid}/></label><label>{ar?'الأكلات المأخوذة':'Tricks won'}<ClearingNumberInput min="0" max="13" value={contractTricks} onChange={setContractTricks}/></label></div>}
+    {game.presetCode==='tarneeb'&&<div className="contract-grid"><label>{ar?'الفريق الطالب':'Bidder team'}<select value={bidderTeam} onChange={e=>setBidderTeam(Number(e.target.value))}>{participants.map(p=><option key={p.key} value={p.teamNumber}>{p.name}</option>)}</select></label><label>{ar?'الطلب':'Bid'}<RoundNumberInput min="7" max="13" value={contractBid} onChange={setContractBid}/></label><label>{ar?'الأكلات المأخوذة':'Tricks won'}<RoundNumberInput min="0" max="13" value={contractTricks} onChange={setContractTricks}/></label></div>}
     <div className="score-inputs">{participants.map((p,i)=><RuleEntry key={p.key} game={scoringGame} participant={p} index={i} entry={entries[p.key]} entries={entries} ruleCode={ruleCode} ar={ar} field={field} toggle={toggle} bidderTeam={bidderTeam} contractBid={contractBid} contractTricks={contractTricks} openLeekha={openLeekha} chooseChineseWinner={chooseChineseWinner} quatorzeWinner={quatorzeWinner} chooseQuatorzeWinner={setQuatorzeWinner} quatorzeAllAtOnce={quatorzeAllAtOnce} preview={validation.result?.scores.find(score=>p.playerIds.includes(score.playerId))}/>)}</div>
-    <label className="note-field">{t.note}<input value={note} onChange={e=>setNote(e.target.value)} maxLength="240" placeholder={t.noteHint}/></label><div className="modal-actions"><button type="button" className="secondary-button" onClick={onClose}>{ar?'إلغاء':'Cancel'}</button><button className="primary-button" disabled={busy||!validation.ok}>{busy?<span className="button-spinner"/>:<><Check size={18}/>{round?(ar?'حفظ التعديل':'Save changes'):t.saveRound}</>}</button></div>
-  </form></div></div>
+    <label className="note-field">{t.note}<input value={note} onChange={e=>setNote(e.target.value)} maxLength="240" placeholder={t.noteHint}/></label>
+    {saveError&&<div className="form-error" role="alert">{gameError(saveError,ar)}</div>}
+    <div className="modal-actions"><button type="button" className="secondary-button" onClick={onClose}>{ar?'إلغاء':'Cancel'}</button><button className="primary-button" disabled={busy||!validation.ok}>{busy?<span className="button-spinner"/>:<><Check size={18}/>{round?(ar?'حفظ التعديل':'Save changes'):t.saveRound}</>}</button></div>
+  </form></div></Modal>
 }
 
 function RuleEntry({game,participant:p,index,entry,entries,ruleCode,ar,field,toggle,bidderTeam,contractBid,contractTricks,openLeekha,chooseChineseWinner,quatorzeWinner,chooseQuatorzeWinner,quatorzeAllAtOnce,preview}) {
   const id=p.key; const preset=game.presetCode
   let controls
-  if(preset==='400') { const score=preview?.points??fourHundredPreview(entry.bid,entry.made,standingTotal(game,p)); controls=<><label className="compact-input">{ar?'الطلب':'Bid'}<ClearingNumberInput min={min400Bid(game,p)} max="13" value={entry.bid} onChange={value=>field(id,'bid',value)}/></label><div className="made-toggle"><button type="button" className={entry.made?'active':''} onClick={()=>toggle(id,'made',true)}>✓ {ar?'أخذ':'Made'}</button><button type="button" className={!entry.made?'missed':''} onClick={()=>toggle(id,'made',false)}>− {ar?'كسر':'Missed'}</button></div><b className={`score-preview ${score<0?'negative':''}`}>{score>0?'+':''}{score}</b></> }
+  if(preset==='400') { const score=preview?.points??fourHundredPreview(entry.bid,entry.made,standingTotal(game,p)); controls=<><label className="compact-input">{ar?'الطلب':'Bid'}<RoundNumberInput min={min400Bid(game,p)} max="13" value={entry.bid} onChange={value=>field(id,'bid',value)}/></label><div className="made-toggle"><button type="button" className={entry.made?'active':''} onClick={()=>toggle(id,'made',true)}>✓ {ar?'أخذ':'Made'}</button><button type="button" className={!entry.made?'missed':''} onClick={()=>toggle(id,'made',false)}>− {ar?'كسر':'Missed'}</button></div><b className={`score-preview ${score<0?'negative':''}`}>{score>0?'+':''}{score}</b></> }
   else if(preset==='tarneeb') { const score=preview?.points??tarneebPreview(p.teamNumber,bidderTeam,contractBid,contractTricks); controls=<b className={`score-preview ${score<0?'negative':''}`}>{score>0?'+':''}{score}</b> }
   else if(preset==='trex'||preset==='trex-complex') controls=<TrexControls id={id} entry={entry} ruleCode={ruleCode} ar={ar} field={field}/>
-  else if(preset==='basra') controls=<><label className="compact-input">{ar?'نقاط الورق':'Card pts'}<ClearingNumberInput min="0" max="13" value={entry.cardPoints} onChange={value=>field(id,'cardPoints',value)}/></label><label className="compact-input">{ar?'باصرة':'Basras'}<ClearingNumberInput min="0" value={entry.basras} onChange={value=>field(id,'basras',value)}/></label><button type="button" className={`majority-button ${entry.majority?'active':''}`} onClick={()=>toggle(id,'majority',!entry.majority)}>+3 {ar?'أكثر ورق':'Most cards'}</button></>
-  else if(preset==='belote') controls=<><label className="compact-input">{ar?'نقاط الورق':'Card pts'}<ClearingNumberInput min="0" max="162" value={entry.cardPoints} onChange={value=>field(id,'cardPoints',value)}/></label><label className="compact-input">{ar?'إعلانات':'Bonuses'}<ClearingNumberInput min="0" max="500" value={entry.bonusPoints} onChange={value=>field(id,'bonusPoints',value)}/></label></>
-  else if(preset==='hand') controls=<NumberControl value={entry.cardPoints} min={0} max={300} onChange={v=>field(id,'cardPoints',v)}/>
+  else if(preset==='basra') controls=<><label className="compact-input">{ar?'نقاط الورق':'Card pts'}<RoundNumberInput min="0" max="13" value={entry.cardPoints} onChange={value=>field(id,'cardPoints',value)}/></label><label className="compact-input">{ar?'باصرة':'Basras'}<RoundNumberInput min="0" max="52" value={entry.basras} onChange={value=>field(id,'basras',value)}/></label><button type="button" className={`majority-button ${entry.majority?'active':''}`} onClick={()=>toggle(id,'majority',!entry.majority)}>+3 {ar?'أكثر ورق':'Most cards'}</button></>
+  else if(preset==='belote') controls=<><label className="compact-input">{ar?'نقاط الورق':'Card pts'}<RoundNumberInput min="0" max="162" value={entry.cardPoints} onChange={value=>field(id,'cardPoints',value)}/></label><label className="compact-input">{ar?'إعلانات':'Bonuses'}<RoundNumberInput min="0" max="500" value={entry.bonusPoints} onChange={value=>field(id,'bonusPoints',value)}/></label></>
+  else if(preset==='hand') controls=<NumberControl name={p.name} ar={ar} value={entry.cardPoints} min={0} max={300} onChange={v=>field(id,'cardPoints',v)}/>
   else if(preset==='chinese') controls=<ChinesePlayerControl id={id} entry={entry} ar={ar} field={field} chooseWinner={chooseChineseWinner}/>
   else if(preset==='quatorze') controls=<QuatorzePlayerControl id={id} entry={entry} winner={quatorzeWinner===p.playerIds[0]} allAtOnce={quatorzeAllAtOnce} ar={ar} field={field} chooseWinner={()=>chooseQuatorzeWinner(p.playerIds[0])}/>
-  else if(preset.startsWith('leekha')) { const available=Math.max(0,36-Object.entries(entries).filter(([key])=>key!==id).reduce((sum,[,value])=>sum+Number(value.points||0),0)); const bonus=isShownLeekha(preset)?openLeekhaBonus(openLeekha,p.playerIds[0]):0; controls=<><NumberControl value={entry.points} min={0} max={available} onChange={v=>field(id,'points',v===''?'':Math.max(0,Math.min(available,Number(v))))}/>{bonus>0&&<b className="score-preview leekha-bonus-preview">{Number(entry.points||0)+bonus}<small>+{bonus}</small></b>}</> }
-  else controls=<NumberControl value={entry.points} min={-9999} max={9999} onChange={v=>field(id,'points',v)}/>
-  return <div className="score-input-row rule-entry"><span className={`score-player-dot dot-${index}`}>{initials(p.name)}</span><div className="rule-player"><strong>{p.name}</strong>{game.teamMode&&<small>{ar?'فريق':'Team'} {p.teamNumber}</small>}</div><div className="rule-controls">{controls}</div></div>
+  else if(preset.startsWith('leekha')){
+    const assigned=Object.entries(entries).reduce((sum,[key,value])=>key===id?sum:sum+Number(value.points||0),0)
+    const available=Math.max(0,36-assigned)
+    const bonus=isShownLeekha(preset)?openLeekhaBonus(openLeekha,p.playerIds[0]):0
+    const setPoints=value=>field(id,'points',value===''?'':Math.min(available,value))
+    controls=<>
+      <NumberControl name={p.name} ar={ar} value={entry.points} min={0} max={available} onChange={setPoints}/>
+      {available>Number(entry.points||0)&&assigned>0&&<button type="button" className="fill-points" onClick={()=>setPoints(available)}>{ar?'أضف الباقي':'Add remaining'} +{available-Number(entry.points||0)}</button>}
+      {bonus>0&&<b className="score-preview leekha-bonus-preview">{Number(entry.points||0)+bonus}<small>+{bonus}</small></b>}
+    </>
+  }
+  else controls=<NumberControl name={p.name} ar={ar} value={entry.points} min={-9999} max={9999} onChange={v=>field(id,'points',v)}/>
+  return <div className="score-input-row rule-entry"><span className={`score-player-dot dot-${index}`}>{initials(p.name)}</span><div className="rule-player"><strong>{p.name}</strong>{game.teamMode&&<small>{ar?'فريق':'Team'} {p.teamNumber}</small>}</div><div className="rule-controls" role="group" aria-label={p.name}>{controls}</div></div>
 }
 
 function ShownLeekhaControls({participants,cards,updateCard,ar}) {
@@ -149,9 +186,9 @@ function ChineseGuide({ar}) {
 }
 
 function ChinesePlayerControl({id,entry,ar,field,chooseWinner}) {
-  const winner=Number(entry.cardsLeft)===0&&entry.cardsLeft!==''
+  const winner=entry.cardsLeft===0
   const score=entry.cardsLeft===''?null:chinesePreview(entry.cardsLeft)
-  return <><button type="button" className={`chinese-winner-button ${winner?'active':''}`} onClick={()=>chooseWinner(id)}><Crown size={15}/>{ar?'خلص أول':'First out'}</button>{!winner&&<label className="compact-input chinese-cards-left">{ar?'ورق باقي':'Cards left'}<ClearingNumberInput min="1" max="13" value={entry.cardsLeft} onChange={value=>field(id,'cardsLeft',value)}/></label>}<b className="score-preview chinese-score-preview">{score??'—'}<small>{ar?'نقطة':'pts'}</small></b></>
+  return <><button type="button" className={`chinese-winner-button ${winner?'active':''}`} onClick={()=>chooseWinner(id)}><Crown size={15}/>{ar?'خلص أول':'First out'}</button>{!winner&&<label className="compact-input chinese-cards-left">{ar?'ورق باقي':'Cards left'}<RoundNumberInput min="1" max="13" value={entry.cardsLeft} onChange={value=>field(id,'cardsLeft',value)}/></label>}<b className="score-preview chinese-score-preview">{score??'—'}<small>{ar?'نقطة':'pts'}</small></b></>
 }
 
 function QuatorzeGuide({allAtOnce,setAllAtOnce,ar}) {
@@ -161,18 +198,26 @@ function QuatorzeGuide({allAtOnce,setAllAtOnce,ar}) {
 function QuatorzePlayerControl({id,entry,winner,allAtOnce,ar,field,chooseWinner}) {
   const penalty=(Number(entry.cardPoints||0)+Number(entry.jokers||0)*25)*(allAtOnce?2:1)
   const score=winner?(allAtOnce?-60:-30):penalty
-  return <><button type="button" className={`quatorze-winner-button ${winner?'active':''}`} onClick={chooseWinner}><Crown size={15}/>{winner?(ar?'الفائز':'Winner'):(ar?'خلّص ورقه':'Went out')}</button>{!winner&&<><label className="compact-input quatorze-card-points">{ar?'قيمة الورق':'Card value'}<ClearingNumberInput min="0" max="140" value={entry.cardPoints} onChange={value=>field(id,'cardPoints',value)}/></label><label className="compact-input quatorze-jokers">{ar?'جوكر':'Jokers'}<select value={entry.jokers} onChange={event=>field(id,'jokers',event.target.value)}><option value="0">0</option><option value="1">1</option><option value="2">2</option></select></label></>}<b className={`score-preview quatorze-score-preview ${score<0?'negative':''}`}>{score>0?'+':''}{score}<small>{ar?'نقطة':'pts'}</small></b></>
+  return <><button type="button" className={`quatorze-winner-button ${winner?'active':''}`} onClick={chooseWinner}><Crown size={15}/>{winner?(ar?'الفائز':'Winner'):(ar?'خلّص ورقه':'Went out')}</button>{!winner&&<><label className="compact-input quatorze-card-points">{ar?'قيمة الورق':'Card value'}<RoundNumberInput min="0" max="140" value={entry.cardPoints} onChange={value=>field(id,'cardPoints',value)}/></label><label className="compact-input quatorze-jokers">{ar?'جوكر':'Jokers'}<select value={entry.jokers} onChange={event=>field(id,'jokers',event.target.value)}><option value="0">0</option><option value="1">1</option><option value="2">2</option></select></label></>}<b className={`score-preview quatorze-score-preview ${score<0?'negative':''}`}>{score>0?'+':''}{score}<small>{ar?'نقطة':'pts'}</small></b></>
 }
 
-function NumberControl({value,min,max,onChange}) { const n=Number(value||0); return <div className="number-stepper"><button type="button" disabled={n<=min} onClick={()=>onChange(n-1)}><Minus size={18}/></button><ClearingNumberInput min={min} max={max} value={value} onChange={onChange}/><button type="button" disabled={n>=max} onClick={()=>onChange(n+1)}><Plus size={18}/></button></div> }
+function NumberControl({name,ar,value,min,max,onChange}){
+  const n=Number(value||0)
+  return <div className={min<0?'number-stepper signed-stepper':'number-stepper'}>
+    {min<0&&<button type="button" aria-label={(ar?'غيّر إشارة نقاط ':'Change score sign for ')+name} disabled={!n} onClick={()=>onChange(-n)}>±</button>}
+    <button type="button" aria-label={(ar?'أنقص نقطة من ':'Subtract one from ')+name} disabled={n<=min} onClick={()=>onChange(n-1)}><Minus size={18}/></button>
+    <RoundNumberInput aria-label={(ar?'نقاط ':'Score for ')+name} min={min} max={max} value={value} onChange={onChange}/>
+    <button type="button" aria-label={(ar?'أضف نقطة إلى ':'Add one to ')+name} disabled={n>=max} onClick={()=>onChange(n+1)}><Plus size={18}/></button>
+  </div>
+}
 
 function TrexControls({id,entry,ruleCode,ar,field}) {
   if(ruleCode==='TREX') return <label className="compact-input finish-input">{ar?'الترتيب':'Finish'}<select value={entry.finishPosition} onChange={e=>field(id,'finishPosition',e.target.value)}>{[1,2,3,4].map(n=><option key={n} value={n}>#{n} · {[200,150,100,50][n-1]}</option>)}</select></label>
   const controls=[]
-  if(ruleCode==='KING'||ruleCode==='COMPLEX') controls.push(<label className="compact-input" key="k">K♥<ClearingNumberInput min="0" max="1" value={entry.kingHearts} onChange={value=>field(id,'kingHearts',value)}/></label>)
-  if(ruleCode==='QUEENS'||ruleCode==='COMPLEX') controls.push(<label className="compact-input" key="q">{ar?'بنات':'Queens'}<ClearingNumberInput min="0" max="4" value={entry.queens} onChange={value=>field(id,'queens',value)}/></label>)
-  if(ruleCode==='DIAMONDS'||ruleCode==='COMPLEX') controls.push(<label className="compact-input" key="d">♦<ClearingNumberInput min="0" max="13" value={entry.diamonds} onChange={value=>field(id,'diamonds',value)}/></label>)
-  if(ruleCode==='COLLECTIONS'||ruleCode==='COMPLEX') controls.push(<label className="compact-input" key="c">{ar?'أكلات':'Tricks'}<ClearingNumberInput min="0" max="13" value={entry.tricks} onChange={value=>field(id,'tricks',value)}/></label>)
+  if(ruleCode==='KING'||ruleCode==='COMPLEX') controls.push(<label className="compact-input" key="k">K♥<RoundNumberInput min="0" max="1" value={entry.kingHearts} onChange={value=>field(id,'kingHearts',value)}/></label>)
+  if(ruleCode==='QUEENS'||ruleCode==='COMPLEX') controls.push(<label className="compact-input" key="q">{ar?'بنات':'Queens'}<RoundNumberInput min="0" max="4" value={entry.queens} onChange={value=>field(id,'queens',value)}/></label>)
+  if(ruleCode==='DIAMONDS'||ruleCode==='COMPLEX') controls.push(<label className="compact-input" key="d">♦<RoundNumberInput min="0" max="13" value={entry.diamonds} onChange={value=>field(id,'diamonds',value)}/></label>)
+  if(ruleCode==='COLLECTIONS'||ruleCode==='COMPLEX') controls.push(<label className="compact-input" key="c">{ar?'أكلات':'Tricks'}<RoundNumberInput min="0" max="13" value={entry.tricks} onChange={value=>field(id,'tricks',value)}/></label>)
   return controls
 }
 
@@ -222,5 +267,4 @@ const openLeekhaBonus=(cards,playerId)=>openCardBonus(cards?.queen,13,playerId)+
 const openLeekhaTotalBonus=cards=>[...new Set([cards?.queen?.capturedBy,cards?.tenDiamonds?.capturedBy].filter(Boolean))].reduce((sum,playerId)=>sum+openLeekhaBonus(cards,playerId),0)
 const trexContracts=(preset,ar)=>preset==='trex-complex'?[{code:'COMPLEX',label:ar?'كومبلكس':'Complex'},{code:'TREX',label:ar?'تركس':'Trex'}]:[{code:'KING',label:ar?'ملك القلوب':'King of Hearts'},{code:'QUEENS',label:ar?'البنات':'Queens'},{code:'DIAMONDS',label:ar?'الديناري':'Diamonds'},{code:'COLLECTIONS',label:ar?'الأكلات':'Collections'},{code:'TREX',label:ar?'تركس':'Trex'}]
 
-const namesForPlayers=(game,ids=[])=>game.players.filter(player=>ids.includes(player.id)).map(player=>player.name).join(' & ')
 const initials=name=>name.split(/\s|&/).filter(Boolean).slice(0,2).map(x=>x[0]).join('').toUpperCase()

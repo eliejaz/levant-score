@@ -33,11 +33,14 @@ pub fn evaluate(game: &GameData, request: &AddRoundRequest) -> ApiResult<Evaluat
                 total_score: player.total_score,
             })
             .collect(),
-        prior_round_rules: game
-            .rounds
-            .iter()
-            .map(|round| round.rule_code.clone())
-            .collect(),
+        prior_round_rules: if game.game.preset_code.starts_with("trex") {
+            game.rounds
+                .iter()
+                .map(|round| round.rule_code.clone())
+                .collect()
+        } else {
+            Vec::new()
+        },
     };
     let input = EngineRound {
         rule_code: request.rule_code.clone(),

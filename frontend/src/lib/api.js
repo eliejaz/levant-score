@@ -24,7 +24,8 @@ export async function api(path, options = {}) {
   let response
   for (let attempt = 0; attempt < attempts; attempt++) {
     try {
-      response = await fetch(`${BASE}${path}`, { ...options, headers })
+      const signal=options.signal??AbortSignal.timeout?.(30000)
+      response = await fetch(BASE+path, { ...options, headers, signal })
     } catch {
       if (attempt + 1 === attempts) throw new ApiError('Unable to reach the server', 0, null)
     }

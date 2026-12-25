@@ -44,7 +44,11 @@ impl IntoResponse for ApiError {
             Json(ErrorBody {
                 status: status.as_u16(),
                 error: label,
-                message: &message,
+                message: if status.is_server_error() {
+                    "Server error. Please try again."
+                } else {
+                    &message
+                },
             }),
         )
             .into_response()

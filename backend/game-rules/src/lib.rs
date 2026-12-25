@@ -95,7 +95,11 @@ pub fn evaluate_round(game: &GameState, request: &RoundRequest) -> Result<RoundE
     let mut used = HashSet::new();
     let mut resolved = Vec::with_capacity(request.scores.len());
     for input in &request.scores {
-        let player = if game.score_mode == "TEAM" && input.team_number.is_some() {
+        let player = if game.score_mode == "TEAM" {
+            require(
+                input.team_number.is_some() && input.player_id.is_none(),
+                "Enter one score per team",
+            )?;
             game.players
                 .iter()
                 .find(|player| player.team_number == input.team_number)
@@ -127,11 +131,45 @@ pub fn evaluate_round(game: &GameState, request: &RoundRequest) -> Result<RoundE
         "Add one score for every player or team",
     )?;
 
+    // Bound counts before applying multipliers. Aggregate totals alone can hide negative counts.
+    match game.preset_code.as_str() {
+        "trex" | "trex-complex" => {
+            for score in &request.scores {
+                require(
+                    (0..=1).contains(&value(score.king_hearts)),
+                    "King of Hearts must be 0 or 1",
+                )?;
+                require(
+                    (0..=4).contains(&value(score.queens)),
+                    "Queens must be from 0 to 4",
+                )?;
+                require(
+                    (0..=13).contains(&value(score.diamonds)),
+                    "Diamonds must be from 0 to 13",
+                )?;
+                require(
+                    (0..=13).contains(&value(score.tricks)),
+                    "Tricks must be from 0 to 13",
+                )?;
+            }
+        }
+        "basra" | "belote" => {
+            let max = if game.preset_code == "basra" { 13 } else { 162 };
+            require(
+                request
+                    .scores
+                    .iter()
+                    .all(|s| (0..=max).contains(&value(s.card_points))),
+                format!("Card points must be from 0 to {max}"),
+            )?;
+        }
+        _ => {}
+    }
+    validate(game, request)?;
     let points: Vec<i32> = resolved
         .iter()
         .map(|(player, input)| calculate(game, input, request, player))
         .collect::<Result<_, _>>()?;
-    validate(game, request, &points)?;
     let scores: Vec<ScoreDelta> = resolved
         .iter()
         .zip(points)
@@ -148,7 +186,10 @@ pub fn evaluate_round(game: &GameState, request: &RoundRequest) -> Result<RoundE
             .iter_mut()
             .find(|player| player.id == delta.player_id)
         {
-            player.total_score += delta.points;
+            player.total_score = player
+                .total_score
+                .checked_add(delta.points)
+                .ok_or("Score is outside the supported range")?;
         }
     }
     let outcome = determine_outcome(&proposed, request);
@@ -182,7 +223,7 @@ fn calculate(
     }
 }
 
-fn validate(game: &GameState, request: &RoundRequest, points: &[i32]) -> Result<(), String> {
+fn validate(game: &GameState, request: &RoundRequest) -> Result<(), String> {
     match game.preset_code.as_str() {
         "leekha-solo" | "leekha-team" => validate_leekha(game, request, false),
         "leekha-solo-shown" | "leekha-team-shown" => validate_leekha(game, request, true),
@@ -193,6 +234,11 @@ fn validate(game: &GameState, request: &RoundRequest, points: &[i32]) -> Result<
         "basra" => validate_basra(request),
         "belote" => validate_belote(request),
         "hand" => {
+            let points = request
+                .scores
+                .iter()
+                .map(|s| required(s.card_points, "Enter each player's cards left"))
+                .collect::<Result<Vec<_>, _>>()?;
             require(
                 points.iter().all(|point| (0..=300).contains(point)),
                 "Hand penalties must be between 0 and 300",
@@ -205,7 +251,10 @@ fn validate(game: &GameState, request: &RoundRequest, points: &[i32]) -> Result<
         "chinese" => validate_chinese(request),
         "quatorze" => validate_quatorze(game, request),
         _ => require(
-            points.iter().all(|point| (-9999..=9999).contains(point)),
+            request
+                .scores
+                .iter()
+                .all(|s| (-9999..=9999).contains(&value(s.points))),
             "Score is outside the supported range",
         ),
     }
@@ -445,23 +494,11 @@ fn calculate_400(input: &ScoreInput, player: &PlayerState) -> Result<i32, String
     if bid == 13 {
         return Ok(if input.made == Some(true) { 41 } else { -41 });
     }
-    let values = HashMap::from([
-        (2, 2),
-        (3, 3),
-        (4, 4),
-        (5, 10),
-        (6, 12),
-        (7, 14),
-        (8, 16),
-        (9, 27),
-        (10, 30),
-        (11, 33),
-        (12, 36),
-    ]);
-    let value = if (5..=6).contains(&bid) && player.total_score >= 30 {
-        bid
-    } else {
-        values[&bid]
+    let value = match bid {
+        2..=4 => bid,
+        5..=6 if player.total_score >= 30 => bid,
+        5..=8 => bid * 2,
+        _ => bid * 3,
     };
     Ok(if input.made == Some(true) {
         value
@@ -476,6 +513,10 @@ fn validate_400(game: &GameState, request: &RoundRequest) -> Result<(), String> 
         .iter()
         .map(|score| required(score.bid, "Enter every player's bid"))
         .collect::<Result<Vec<_>, _>>()?;
+    require(
+        bids.iter().all(|bid| (2..=13).contains(bid)),
+        "400 bids must be between 2 and 13",
+    )?;
     let high_score = game
         .players
         .iter()
@@ -752,12 +793,13 @@ fn determine_outcome(game: &GameState, request: &RoundRequest) -> Option<GameOut
         .is_some_and(|limit| game.round_count >= limit)
     {
         let standings = standing_values(game);
-        let winner = if game.score_direction == "LOW_WINS" {
-            standings.iter().min_by_key(|standing| standing.total)
-        } else {
-            standings.iter().max_by_key(|standing| standing.total)
-        }?;
-        return Some(outcome_for_standing(game, "ROUND_LIMIT", winner, None));
+        return ranked_outcome(
+            game,
+            "ROUND_LIMIT",
+            &standings,
+            game.score_direction == "LOW_WINS",
+            None,
+        );
     }
     let target = game.target_score?;
     if game.threshold_rule == "NONE" || game.round_count == 0 {
@@ -792,7 +834,7 @@ fn determine_outcome(game: &GameState, request: &RoundRequest) -> Option<GameOut
             if teams.len() < 2 {
                 return None;
             }
-            threshold += 10;
+            threshold = threshold.checked_add(10)?;
         }
     }
     if game.threshold_rule == "LOSE_AT_OR_ABOVE" {
@@ -800,12 +842,13 @@ fn determine_outcome(game: &GameState, request: &RoundRequest) -> Option<GameOut
             .iter()
             .filter(|standing| standing.total >= target)
             .max_by_key(|standing| standing.total)?;
-        if game.team_mode {
+        if game.team_mode && game.score_mode == "INDIVIDUAL" {
+            // Leekha keeps individual scores but the whole partnership loses.
             let winning_team = game
                 .players
                 .iter()
-                .find(|player| player.team_number != loser.team_number)
-                .and_then(|player| player.team_number);
+                .find(|player| player.team_number != loser.team_number)?
+                .team_number;
             return Some(outcome_for_team(
                 game,
                 "LOSE_AT_OR_ABOVE",
@@ -813,44 +856,57 @@ fn determine_outcome(game: &GameState, request: &RoundRequest) -> Option<GameOut
                 Some(loser.key),
             ));
         }
-        let winner = current.iter().min_by_key(|standing| standing.total)?;
-        return Some(GameOutcome {
-            reason: "LOSE_AT_OR_ABOVE".into(),
-            winner_player_ids: player_ids_for_standing(game, winner),
-            loser_player_ids: player_ids_for_standing(game, loser),
-            trigger_player_id: Some(loser.key.to_owned()),
-        });
+        let trigger = loser.key;
+        let loser_ids = player_ids_for_standing(game, loser);
+        let remaining = current
+            .into_iter()
+            .filter(|s| s.key != trigger)
+            .collect::<Vec<_>>();
+        let low_wins = game.preset_code != "custom" || game.score_direction == "LOW_WINS";
+        let mut outcome = ranked_outcome(
+            game,
+            "LOSE_AT_OR_ABOVE",
+            &remaining,
+            low_wins,
+            Some(trigger),
+        )?;
+        outcome.loser_player_ids = loser_ids;
+        return Some(outcome);
     }
-    let winner = current
+    let trigger = current
         .iter()
-        .filter(|standing| standing.total >= target)
-        .max_by_key(|standing| standing.total)?;
-    Some(outcome_for_standing(
-        game,
-        "WIN_AT_OR_ABOVE",
-        winner,
-        Some(winner.key),
-    ))
+        .filter(|s| s.total >= target)
+        .max_by_key(|s| s.total)?;
+    ranked_outcome(game, "WIN_AT_OR_ABOVE", &current, false, Some(trigger.key))
 }
 
-fn outcome_for_standing(
+// All participants tied for the winning total share the result.
+fn ranked_outcome(
     game: &GameState,
     reason: &str,
-    winner: &StandingValue<'_>,
+    standings: &[StandingValue<'_>],
+    low_wins: bool,
     trigger: Option<&str>,
-) -> GameOutcome {
-    let winner_ids = player_ids_for_standing(game, winner);
-    GameOutcome {
+) -> Option<GameOutcome> {
+    let totals = standings.iter().map(|s| s.total);
+    let best = if low_wins { totals.min() } else { totals.max() }?;
+    let winners = standings
+        .iter()
+        .filter(|s| s.total == best)
+        .flat_map(|s| player_ids_for_standing(game, s))
+        .collect::<Vec<_>>();
+    let losers = game
+        .players
+        .iter()
+        .filter(|p| !winners.contains(&p.id))
+        .map(|p| p.id.clone())
+        .collect();
+    Some(GameOutcome {
         reason: reason.into(),
-        winner_player_ids: winner_ids.clone(),
-        loser_player_ids: game
-            .players
-            .iter()
-            .filter(|player| !winner_ids.contains(&player.id))
-            .map(|player| player.id.clone())
-            .collect(),
+        winner_player_ids: winners,
+        loser_player_ids: losers,
         trigger_player_id: trigger.map(str::to_owned),
-    }
+    })
 }
 
 fn outcome_for_team(
@@ -976,7 +1032,7 @@ mod wasm {
 
     #[no_mangle]
     pub extern "C" fn engine_version() -> u32 {
-        5
+        6
     }
 
     #[no_mangle]
