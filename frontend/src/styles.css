@@ -103,4 +103,5 @@ body:has(dialog[open]){overflow:hidden}
 .number-stepper.signed-stepper{grid-template-columns:38px 38px minmax(64px,1fr) 38px}
 .signed-stepper button:first-child{font-size:19px;border-inline-end:1px solid #dfe2dc}
 .rule-controls .fill-points{padding:8px 12px;min-height:36px;border-radius:9px;border:1px solid #cadfd6;background:#f3faf6;color:#18523d;font-size:12px;font-weight:700}
+@media(max-width:620px){.rule-controls .fill-points{order:1;flex:0 0 100%;min-height:44px}}
 @media(max-width:680px){.number-stepper.signed-stepper{grid-template-columns:46px 46px minmax(64px,1fr) 46px}}
